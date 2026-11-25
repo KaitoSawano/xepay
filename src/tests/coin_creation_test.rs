@@ -48,7 +48,6 @@ fn block_with_inflated_reward_is_rejected() {
             chain.nbits,
             Vec::new(),
             dummy_address(),
-            String::new(),
             prev.chainwork,
         )
         .expect("failed to create block");
@@ -89,7 +88,6 @@ fn block_with_fake_total_fees_is_rejected() {
             chain.nbits,
             Vec::new(),
             dummy_address(),
-            String::new(),
             prev.chainwork,
         )
         .expect("failed to create block");
@@ -130,7 +128,6 @@ fn block_with_wrong_subsidy_is_rejected() {
             chain.nbits,
             Vec::new(),
             dummy_address(),
-            String::new(),
             prev.chainwork,
         )
         .expect("failed to create block");
@@ -172,7 +169,6 @@ fn block_with_deflated_reward_is_rejected() {
             chain.nbits,
             Vec::new(),
             dummy_address(),
-            String::new(),
             prev.chainwork,
         )
         .expect("failed to create block");

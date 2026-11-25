@@ -93,6 +93,13 @@ pub fn write_message<W: Write>(writer: &mut W, command: &str, payload: &[u8]) ->
         ));
     }
 
+    if payload.len() > MAX_PAYLOAD_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("payload too large: {} bytes", payload.len()),
+        ));
+    }
+
     let mut header = [0u8; HEADER_LEN];
     let magic = spec::current_network().magic();
     header[0..4].copy_from_slice(&magic);
@@ -151,5 +158,31 @@ mod tests {
         buf[last] ^= 0xff;
         let mut cursor = std::io::Cursor::new(buf);
         assert!(read_message(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn all_commands_fit_in_header() {
+        use crate::p2p::message::Message;
+        let commands = [
+            Message::Verack.command(),
+            Message::GetAddr.command(),
+            Message::Ping(0).command(),
+            Message::Pong(0).command(),
+            Message::Reject {
+                command: String::new(),
+                code: 0,
+                reason: String::new(),
+            }
+            .command(),
+        ];
+        for cmd in commands {
+            assert!(
+                cmd.len() <= COMMAND_LEN,
+                "command '{}' ({} chars) exceeds COMMAND_LEN ({})",
+                cmd,
+                cmd.len(),
+                COMMAND_LEN
+            );
+        }
     }
 }

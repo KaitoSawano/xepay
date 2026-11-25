@@ -20,6 +20,10 @@ pub fn derive_key(password: &str, salt_hex: &str) -> [u8; 32] {
 
 /// Encrypt a string using AES-256-GCM. Returns base64 ciphertext.
 pub fn aes_encrypt(key: &[u8; 32], nonce_bytes: &[u8], plaintext: &str) -> Result<String, String> {
+    // `Nonce::from_slice` panics on a wrong length; return an error instead.
+    if nonce_bytes.len() != 12 {
+        return Err("nonce must be exactly 12 bytes".to_string());
+    }
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     let nonce = Nonce::from_slice(nonce_bytes);
     let ciphertext = cipher
@@ -37,6 +41,9 @@ pub fn aes_decrypt(
     nonce_bytes: &[u8],
     ciphertext_b64: &str,
 ) -> Result<String, String> {
+    if nonce_bytes.len() != 12 {
+        return Err("nonce must be exactly 12 bytes".to_string());
+    }
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     let nonce = Nonce::from_slice(nonce_bytes);
     let ciphertext =

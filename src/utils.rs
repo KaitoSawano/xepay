@@ -50,6 +50,12 @@ pub fn parse_xepc(s: &str) -> Result<u64, String> {
         return Err("empty amount".into());
     }
 
+    if !whole_str.bytes().all(|c| c.is_ascii_digit())
+        || !frac_str.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Err("amount must contain only digits and one decimal point".into());
+    }
+
     let whole: u64 = if whole_str.is_empty() {
         0
     } else {

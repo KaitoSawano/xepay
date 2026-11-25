@@ -25,7 +25,6 @@ pub struct Block {
     pub mined_for: String,
     pub previous_hash: String,
     pub merkle_root: String,
-    pub state_root: String,
     pub hash: String,
     pub nonce: u64,
     pub nbits: u32,
@@ -40,9 +39,94 @@ pub struct Block {
     #[serde(with = "crate::utils::u128_string")]
     pub chainwork: u128,
     pub transactions: Vec<Transaction>,
+    /// Merkle-trie state root after applying this block (hex). Empty
+    /// for blocks below `rules::state_root_activation_height()`.
+    #[serde(default)]
+    pub state_root: String,
+}
+
+/// Block layout written before `state_root` existed (bincode is not
+/// self-describing, so old block files need their own decoder).
+#[derive(Deserialize)]
+struct BlockV0 {
+    nversion: u32,
+    index: u64,
+    timestamp: u128,
+    mined_at: String,
+    mined_for: String,
+    previous_hash: String,
+    merkle_root: String,
+    hash: String,
+    nonce: u64,
+    nbits: u32,
+    reward: u64,
+    subsidy: u64,
+    total_fees: u64,
+    coinbase_txid: String,
+    blockchain_size: u64,
+    genesis_output_script: String,
+    miner_pubkey: String,
+    miner_signature: String,
+    #[serde(with = "crate::utils::u128_string")]
+    chainwork: u128,
+    transactions: Vec<Transaction>,
 }
 
 impl Block {
+    /// Decode a bincode block, accepting the pre-state-root layout.
+    pub fn from_bincode(data: &[u8]) -> Result<Block, String> {
+        if let Ok(b) = bincode::deserialize::<Block>(data) {
+            return Ok(b);
+        }
+        let o: BlockV0 = bincode::deserialize(data).map_err(|e| e.to_string())?;
+        Ok(Block {
+            nversion: o.nversion,
+            index: o.index,
+            timestamp: o.timestamp,
+            mined_at: o.mined_at,
+            mined_for: o.mined_for,
+            previous_hash: o.previous_hash,
+            merkle_root: o.merkle_root,
+            hash: o.hash,
+            nonce: o.nonce,
+            nbits: o.nbits,
+            reward: o.reward,
+            subsidy: o.subsidy,
+            total_fees: o.total_fees,
+            coinbase_txid: o.coinbase_txid,
+            blockchain_size: o.blockchain_size,
+            genesis_output_script: o.genesis_output_script,
+            miner_pubkey: o.miner_pubkey,
+            miner_signature: o.miner_signature,
+            chainwork: o.chainwork,
+            transactions: o.transactions,
+            state_root: String::new(),
+        })
+    }
+
+    /// Set the state root and refresh the hash.
+    pub fn with_state_root(mut self, root: String) -> Self {
+        if !rules::state_root_active(self.index) {
+            return self;
+        }
+        self.state_root = root;
+        self.hash = self.calculate_hash();
+        self
+    }
+
+    /// Header-only copy (no transactions). From the activation height the
+    /// hash does not depend on the transactions, so it can be verified.
+    pub fn header_only(&self) -> Block {
+        let mut h = self.clone();
+        h.transactions.clear();
+        h
+    }
+
+    /// True when `hash` can be recomputed from the header alone.
+    pub fn hash_is_header_only(&self) -> bool {
+        rules::state_root_active(self.index)
+    }
+
     pub fn compute_merkle_root(transactions: &[Transaction]) -> String {
         if transactions.is_empty() {
             return sha3_256_hex(b"empty");
@@ -124,7 +208,6 @@ impl Block {
             nbits,
             transactions,
             String::new(),
-            String::new(),
             0,
         )
     }
@@ -137,7 +220,6 @@ impl Block {
         nbits: u32,
         transactions: Vec<Transaction>,
         mined_for: String,
-        state_root: String,
         previous_chainwork: u128,
     ) -> Result<Self, String> {
         let ts = now_millis();
@@ -168,7 +250,6 @@ impl Block {
             mined_for,
             previous_hash,
             merkle_root,
-            state_root,
             hash: String::new(),
             nonce: 0,
             nbits,
@@ -182,6 +263,7 @@ impl Block {
             miner_signature: String::new(),
             chainwork,
             transactions,
+            state_root: String::new(),
         };
         b.hash = b.calculate_hash();
         Ok(b)
@@ -226,7 +308,6 @@ impl Block {
             mined_for: "GENESIS".to_string(),
             previous_hash: "0".repeat(64),
             merkle_root,
-            state_root: String::new(),
             hash: String::new(),
             nonce: 0,
             nbits,
@@ -240,6 +321,7 @@ impl Block {
             miner_signature: String::new(),
             chainwork: block_work,
             transactions,
+            state_root: String::new(),
         };
 
         if !pow::mine(&mut b, nbits) {
@@ -335,7 +417,6 @@ impl Block {
             mined_for: "GENESIS".to_string(),
             previous_hash: "0".repeat(64),
             merkle_root,
-            state_root: String::new(),
             hash,
             nonce,
             nbits,
@@ -349,6 +430,7 @@ impl Block {
             miner_signature: String::new(),
             chainwork: block_work,
             transactions,
+            state_root: String::new(),
         }
     }
 
@@ -365,9 +447,7 @@ impl Block {
         payload.push(0);
         payload.extend_from_slice(self.previous_hash.as_bytes());
         payload.push(0);
-        payload.extend_from_slice(self.merkle_root.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(self.state_root.as_bytes());
+        payload.extend_from_slice(&self.merkle_root.as_bytes());
         payload.push(0);
         payload.extend_from_slice(&self.nonce.to_be_bytes());
         payload.extend_from_slice(&self.nbits.to_be_bytes());
@@ -385,7 +465,16 @@ impl Block {
         payload.push(0);
         payload.extend_from_slice(&self.chainwork.to_be_bytes());
 
-        // Transactions
+        if rules::state_root_active(self.index) {
+            // The header commits to the transactions through merkle_root
+            // (txid covers the full tx incl. signature) and to the state
+            // through state_root, so headers verify without bodies.
+            payload.extend_from_slice(self.state_root.as_bytes());
+            payload.push(0);
+            return sha3_256_hex(&payload);
+        }
+
+        // Legacy layout: Transactions
         payload.extend_from_slice(&(self.transactions.len() as u64).to_be_bytes());
         for tx in &self.transactions {
             payload.extend_from_slice(tx.from.as_bytes());

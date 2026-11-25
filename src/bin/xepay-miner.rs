@@ -60,10 +60,9 @@ fn main() {
             }
         };
 
-        let subsidy_satoshi = template["subsidy_ald"].as_str().unwrap_or("0").parse::<u64>().unwrap_or(0);
-        let total_fees_satoshi = template["total_fees_ald"].as_str().unwrap_or("0").parse::<u64>().unwrap_or(0);
-        let reward_satoshi = template["reward_ald"].as_str().unwrap_or("0").parse::<u64>().unwrap_or(0);
-        let state_root = template["state_root"].as_str().unwrap_or("").to_string();
+        let subsidy_ald = template["subsidy_ald"].as_str().unwrap_or("0").parse::<u64>().unwrap_or(0);
+        let total_fees_ald = template["total_fees_ald"].as_str().unwrap_or("0").parse::<u64>().unwrap_or(0);
+        let reward_ald = template["reward_ald"].as_str().unwrap_or("0").parse::<u64>().unwrap_or(0);
 
         let mempool: Vec<Transaction> =
             serde_json::from_value(template["mempool"].clone()).unwrap_or_default();
@@ -71,15 +70,16 @@ fn main() {
         let mut block = match Block::new_for(
             height,
             previous_hash,
-            subsidy_satoshi,
-            total_fees_satoshi,
+            subsidy_ald,
+            total_fees_ald,
             nbits,
             mempool,
             target_address.clone(),
-            state_root,
             previous_chainwork,
         ) {
-            Ok(b) => b,
+            Ok(b) => b.with_state_root(
+                template["state_root"].as_str().unwrap_or("").to_string(),
+            ),
             Err(e) => {
                 println!("[miner] failed to create block: {}", e);
                 std::thread::sleep(std::time::Duration::from_secs(1));
@@ -87,10 +87,10 @@ fn main() {
             }
         };
 
-        if block.reward != reward_satoshi {
+        if block.reward != reward_ald {
             println!(
                 "[miner] WARNING: reward mismatch. Block reward: {}, Template reward: {}",
-                block.reward, reward_satoshi
+                block.reward, reward_ald
             );
         }
 

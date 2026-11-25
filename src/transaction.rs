@@ -182,13 +182,25 @@ impl Transaction {
         sha3_256_hex(payload.as_bytes())
     }
 
+    /// Sign and include the public key (needed for the first spend).
     pub fn sign(&mut self, secret_hex: &str) -> Result<(), String> {
+        self.sign_opt(secret_hex, true)
+    }
+
+    /// Sign; when `include_public_key` is false the key is left out of the
+    /// transaction (allowed once the sender's key is registered on chain).
+    /// The signing hash does not cover the key, so the signature is the same.
+    pub fn sign_opt(&mut self, secret_hex: &str, include_public_key: bool) -> Result<(), String> {
         use crate::dilithium::{keypair::KeyPair, sign};
 
         let sk = hex::decode(secret_hex).map_err(|e| e.to_string())?;
         let kp = KeyPair::from_secret(&sk)?;
 
-        self.public_key = kp.public_key.clone();
+        self.public_key = if include_public_key {
+            kp.public_key.clone()
+        } else {
+            Vec::new()
+        };
 
         let msg = hex::decode(self.signing_hash()).map_err(|e| e.to_string())?;
         let sig = sign::sign(&kp.secret_key, &msg)?;

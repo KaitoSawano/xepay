@@ -4,7 +4,7 @@
 
 //! Anchor connections for eclipse attack resistance.
 //!
-//! Bitcoin Core maintains up to 2 block-relay-only anchor connections
+//! Reference implementations maintain up to 2 block-relay-only anchor connections
 //! that persist across restarts. These connections are stored in
 //! anchors.dat and help prevent eclipse attacks [citation:1][citation:5].
 
@@ -53,7 +53,7 @@ pub fn save_anchors(anchors: &[Anchor]) -> std::io::Result<()> {
     std::fs::write(path, json)
 }
 
-/// Delete the anchors file. Bitcoin Core deletes anchors.dat after
+/// Delete the anchors file. Reference implementations delete anchors.dat after
 /// loading to avoid reconnecting to anchors after an unclean shutdown
 /// [citation:16].
 pub fn delete_anchors_file() {

@@ -44,6 +44,10 @@ pub struct Peer {
     pub misbehavior: u32,
     pub read_buf: Vec<u8>,
     pub write_buf: Vec<u8>,
+    /// True when the peer has sent `sendheaders` (the headers-announcement protocol), which means
+    /// it prefers to receive new block announcements as `headers`
+    /// messages instead of `inv` messages.
+    pub prefers_headers: bool,
 }
 
 impl Peer {
@@ -78,6 +82,7 @@ impl Peer {
             misbehavior: 0,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
+            prefers_headers: false,
         }
     }
 

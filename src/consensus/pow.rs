@@ -4,11 +4,11 @@
 
 //! Proof-of-work consensus parameters for XEPAY.
 
-/// Genesis nBits. This value is the same as Litecoin: 0x1e0ffff0.
+/// Genesis nBits. This value is 0x1e0ffff0.
 pub const GENESIS_NBITS: u32 = 0x1e0ffff0;
 
 /// The proof-of-work limit for Mainnet and Testnet.
-/// This value is the same as Litecoin: 00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+/// This value is 00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 pub const POW_LIMIT_MAIN: &str = "00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 /// The proof-of-work limit for Regtest.

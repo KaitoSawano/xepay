@@ -131,19 +131,19 @@ pub fn rule_message_format(tx: &Transaction) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Bitcoin-Grade: Ensure the amount is within the valid money range.
+/// Strict rule: Ensure the amount is within the valid money range.
 /// This prevents integer overflow attacks where a user tries to send
 /// an amount larger than the total supply.
 pub fn rule_money_range(tx: &Transaction) -> Result<(), ValidationError> {
     let max_money = spec::MAX_SUPPLY;
-    
+
     if tx.amount > max_money {
         return Err(ValidationError::new(
             "E005",
             format!("amount {} exceeds MAX_MONEY {}", tx.amount, max_money),
         ));
     }
-    
+
     if tx.fee > max_money {
         return Err(ValidationError::new(
             "E005",
@@ -185,24 +185,22 @@ pub fn rule_note_length(tx: &Transaction) -> Result<(), ValidationError> {
     Ok(())
 }
 
-pub fn rule_signature(tx: &Transaction) -> Result<(), ValidationError> {
+/// Verify the signature of `tx` against the public key `pk`.
+pub fn rule_signature_with(tx: &Transaction, pk: &[u8]) -> Result<(), ValidationError> {
     if is_special_tx(tx) {
         return Ok(());
     }
-    if tx.public_key.is_empty() {
+    if pk.is_empty() {
         return Err(ValidationError::new("E010", "public key is empty"));
     }
     if tx.signature.is_empty() {
         return Err(ValidationError::new("E010", "signature is empty"));
     }
-    
-    let pk = &tx.public_key;
-    let sig = &tx.signature;
-    
+
     let msg = hex::decode(tx.signing_hash())
         .map_err(|_| ValidationError::new("E010", "signing hash is not hexadecimal"))?;
-        
-    if !verify::verify(pk, &msg, sig) {
+
+    if !verify::verify(pk, &msg, &tx.signature) {
         return Err(ValidationError::new(
             "E010",
             format!("signature is invalid for txid {}", tx.txid),
@@ -211,15 +209,19 @@ pub fn rule_signature(tx: &Transaction) -> Result<(), ValidationError> {
     Ok(())
 }
 
-pub fn rule_address_matches_pubkey(tx: &Transaction) -> Result<(), ValidationError> {
+/// Signature check using the key carried inside the transaction.
+pub fn rule_signature(tx: &Transaction) -> Result<(), ValidationError> {
+    rule_signature_with(tx, &tx.public_key)
+}
+
+/// The sender address must be derived from the public key `pk`.
+pub fn rule_address_matches_with(tx: &Transaction, pk: &[u8]) -> Result<(), ValidationError> {
     if is_special_tx(tx) {
         return Ok(());
     }
-    if tx.public_key.is_empty() {
+    if pk.is_empty() {
         return Err(ValidationError::new("E011", "public key is empty"));
     }
-    
-    let pk = &tx.public_key;
 
     let hrp = crate::blockchain::bech32_hrp();
     let expected = if tx.from.starts_with(&format!("{}1", hrp)) {
@@ -239,6 +241,29 @@ pub fn rule_address_matches_pubkey(tx: &Transaction) -> Result<(), ValidationErr
         ));
     }
     Ok(())
+}
+
+/// Address check using the key carried inside the transaction.
+pub fn rule_address_matches_pubkey(tx: &Transaction) -> Result<(), ValidationError> {
+    rule_address_matches_with(tx, &tx.public_key)
+}
+
+/// Find the public key to verify `tx` with: the one inside the transaction
+/// or, from the registry activation height, the key registered earlier for
+/// the sender (looked up through `lookup`).
+pub fn resolve_pubkey<F>(tx: &Transaction, height: u64, lookup: F) -> Result<Vec<u8>, ValidationError>
+where
+    F: Fn(&str) -> Option<Vec<u8>>,
+{
+    if !tx.public_key.is_empty() {
+        return Ok(tx.public_key.clone());
+    }
+    if rules::pubkey_registry_active(height) {
+        return lookup(&tx.from).ok_or_else(|| {
+            ValidationError::new("E014", "public key omitted but the sender has no registered key")
+        });
+    }
+    Err(ValidationError::new("E010", "public key is empty"))
 }
 
 pub fn rule_txid_consistent(tx: &Transaction) -> Result<(), ValidationError> {
@@ -288,7 +313,9 @@ pub fn rule_sufficient_balance(chain: &Blockchain, tx: &Transaction) -> Result<(
         return Ok(());
     }
     let balance = chain.mature_balance_at(&tx.from, chain.height());
-    let need = tx.amount.saturating_add(tx.fee);
+    let need = tx.amount.checked_add(tx.fee).ok_or_else(|| {
+        ValidationError::new("E005", "amount + fee overflows u64")
+    })?;
     if balance < need {
         return Err(ValidationError::new(
             "E021",
@@ -346,7 +373,7 @@ pub fn rule_block_reward(block: &Block) -> Result<(), ValidationError> {
     // FIX: Use checked_add to prevent overflow if a miner tries to claim u64::MAX
     let expected = block.subsidy.checked_add(block.total_fees)
         .ok_or_else(|| ValidationError::new("E046", "block reward overflow"))?;
-        
+
     if block.reward != expected {
         return Err(ValidationError::new(
             "E046",
@@ -360,7 +387,14 @@ pub fn rule_block_reward(block: &Block) -> Result<(), ValidationError> {
 }
 
 pub fn rule_block_total_fees(block: &Block) -> Result<(), ValidationError> {
-    let computed: u64 = block.transactions.iter().map(|tx| tx.fee).sum();
+    // Checked sum: a plain `.sum()` wraps in release builds (and panics in
+    // debug builds), which is the classic "value out of thin air" bug.
+    let mut computed: u64 = 0;
+    for tx in &block.transactions {
+        computed = computed.checked_add(tx.fee).ok_or_else(|| {
+            ValidationError::new("E047", "sum of transaction fees overflows u64")
+        })?;
+    }
     if block.total_fees != computed {
         return Err(ValidationError::new(
             "E047",
@@ -481,7 +515,7 @@ pub fn rule_block_previous_hash(prev: &Block, cur: &Block) -> Result<(), Validat
 }
 
 pub fn rule_block_index_sequential(prev: &Block, cur: &Block) -> Result<(), ValidationError> {
-    if cur.index != prev.index + 1 {
+    if prev.index.checked_add(1) != Some(cur.index) {
         return Err(ValidationError::new(
             "E036",
             format!(
@@ -561,6 +595,69 @@ pub fn rule_genesis_fingerprint_for(block: &Block, network: Network) -> Result<(
     Ok(())
 }
 
+/// The state root must be absent before the activation height (it is not
+/// hashed there, so it would be malleable) and a 32-byte hex string after.
+pub fn rule_block_state_root_format(block: &Block) -> Result<(), ValidationError> {
+    if rules::state_root_active(block.index) {
+        let ok = block.state_root.len() == 64
+            && block.state_root.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+        if !ok {
+            return Err(ValidationError::new("E060", "state root missing or malformed"));
+        }
+    } else if !block.state_root.is_empty() {
+        return Err(ValidationError::new(
+            "E061",
+            "state root not allowed before activation height",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a header without its transactions. From the activation
+/// height the hash is recomputed; below it only linkage and the proof of
+/// work claim can be checked, the body check happens on block download.
+pub fn validate_header_only(prev: &Block, h: &Block) -> Result<(), ValidationError> {
+    rule_block_version(h)?;
+    rule_block_index_sequential(prev, h)?;
+    rule_block_previous_hash(prev, h)?;
+    rule_block_state_root_format(h)?;
+    if h.hash_is_header_only() && h.hash != h.calculate_hash() {
+        return Err(ValidationError::new("E062", "header hash does not match header"));
+    }
+    rule_header_nbits_path(prev, h)?;
+    rule_block_pow(h)?;
+    rule_block_timestamp_monotonic(prev, h)?;
+    rule_block_chainwork(prev, h)?;
+    Ok(())
+}
+
+/// Difficulty may only follow the real retarget path, otherwise a peer
+/// could mint cheap headers with an arbitrarily easy `nbits`. Inside an
+/// interval nbits must equal the parent's; right after a retarget block
+/// the target may change by at most the clamp used by `adjust_difficulty`
+/// (x0.25 .. x4, with slack for nbits rounding). Regtest never retargets.
+pub fn rule_header_nbits_path(prev: &Block, h: &Block) -> Result<(), ValidationError> {
+    let retarget_boundary = spec::current_network() != Network::Regtest
+        && prev.index > 0
+        && prev.index % spec::DIFFICULTY_ADJUST_INTERVAL == 0;
+    let ok = if !retarget_boundary {
+        h.nbits == prev.nbits
+    } else {
+        let pt = pow::nbits_to_target(prev.nbits);
+        let ht = pow::nbits_to_target(h.nbits);
+        let max = crate::blockchain::scale_target(&pt, 1040);
+        let min = crate::blockchain::scale_target(&pt, 48);
+        ht <= max && ht >= min
+    };
+    if !ok {
+        return Err(ValidationError::new(
+            "E063",
+            format!("nbits of header {} does not follow the difficulty rules", h.index),
+        ));
+    }
+    Ok(())
+}
+
 pub fn rule_genesis_fingerprint(block: &Block) -> Result<(), ValidationError> {
     rule_genesis_fingerprint_for(block, spec::current_network())
 }
@@ -610,7 +707,13 @@ pub fn rule_genesis_pow(block: &Block) -> Result<(), ValidationError> {
 }
 
 pub fn is_special_tx(tx: &Transaction) -> bool {
-    tx.from == "COINBASE" || tx.from == "GENESIS" || tx.from == "NETWORK" || tx.from == "MEMPOOL"
+    // Only the two synthetic transactions embedded in the genesis block
+    // are special. The previous implementation also treated the strings
+    // "NETWORK" and "MEMPOOL" as special, which let a transaction with
+    // `from = "NETWORK"` bypass every validation rule and skip the state
+    // transition entirely. That is a consensus hole, so those two
+    // markers have been removed.
+    tx.from == "COINBASE" || tx.from == "GENESIS"
 }
 
 pub fn is_valid_address(addr: &str, chain: &Blockchain) -> bool {
@@ -630,11 +733,61 @@ pub fn validate_transaction(chain: &Blockchain, tx: &Transaction) -> Result<(), 
     rule_amount_nonzero(tx)?;
     rule_money_range(tx)?;
     rule_note_length(tx)?;
-    rule_signature(tx)?;
-    rule_address_matches_pubkey(tx)?;
+    let next_height = chain.height().saturating_add(1);
+    let pk = resolve_pubkey(tx, next_height, |a| chain.state.get_pubkey(a))?;
+    rule_signature_with(tx, &pk)?;
+    rule_address_matches_with(tx, &pk)?;
     rule_nonce(chain, tx)?;
     rule_sufficient_balance(chain, tx)?;
 
+    Ok(())
+}
+
+/// Validate a transaction as a member of the block being built at `height`.
+///
+/// Unlike `validate_transaction` (which is for NEW mempool entries and
+/// therefore expects the nonce after all pending ones), this uses the exact
+/// block rule: the nonce must equal the account nonce in the state the block
+/// is being built on. Using the mempool rule here made every pending
+/// transaction of a sender look invalid, so blocks were mined empty.
+pub fn validate_tx_for_block(
+    chain: &Blockchain,
+    tx: &Transaction,
+    height: u64,
+) -> Result<(), ValidationError> {
+    if is_special_tx(tx) {
+        return Err(ValidationError::new("E026", "special transaction in a block"));
+    }
+    rule_txid_consistent(tx)?;
+    rule_address_format(&tx.from, chain)?;
+    rule_address_format(&tx.to, chain)?;
+    rule_self_send(tx)?;
+    rule_message_format(tx)?;
+    rule_amount_nonzero(tx)?;
+    rule_money_range(tx)?;
+    rule_note_length(tx)?;
+    let pk = resolve_pubkey(tx, height, |a| chain.state.get_pubkey(a))?;
+    rule_signature_with(tx, &pk)?;
+    rule_address_matches_with(tx, &pk)?;
+
+    let expected = chain.nonce_of(&tx.from);
+    if tx.nonce != expected {
+        return Err(ValidationError::new(
+            "E022",
+            format!("invalid nonce for {}: got {}, expected {}", tx.from, tx.nonce, expected),
+        ));
+    }
+    let need = tx
+        .amount
+        .checked_add(tx.fee)
+        .ok_or_else(|| ValidationError::new("E005", "amount + fee overflows u64"))?;
+    let balance = chain.mature_balance_at(&tx.from, height);
+    if balance < need {
+        return Err(ValidationError::new(
+            "E021",
+            format!("insufficient mature balance: required {} ald, available {} ald", need, balance),
+        ));
+    }
     Ok(())
 }
 
@@ -645,14 +798,58 @@ pub fn validate_block_transactions(
 ) -> Result<(), ValidationError> {
     let mut overlay_balances: BTreeMap<String, u64> = BTreeMap::new();
     let mut overlay_nonces: BTreeMap<String, u64> = BTreeMap::new();
+    let mut seen_txids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut registered_in_block: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
     for tx in transactions {
         if is_special_tx(tx) {
             continue;
         }
 
+        // Strict rule: reject a block that contains the same txid twice.
+        // Without this check, a miner could include the same transaction
+        // multiple times and inflate the effective supply.
+        if !seen_txids.insert(tx.txid.clone()) {
+            return Err(ValidationError::new(
+                "E025",
+                format!("duplicate txid in block: {}", tx.txid),
+            ));
+        }
+
+        // Structural checks that do not depend on the chain state.
+        rule_txid_consistent(tx)?;
+        rule_address_format(&tx.from, chain)?;
+        rule_address_format(&tx.to, chain)?;
         rule_self_send(tx)?;
+        rule_message_format(tx)?;
+        rule_amount_nonzero(tx)?;
         rule_money_range(tx)?;
+        rule_note_length(tx)?;
+        // Key resolution: carried key, else one registered by an earlier
+        // transaction of this block, else the on-chain registry.
+        let pk = if !tx.public_key.is_empty() {
+            tx.public_key.clone()
+        } else if rules::pubkey_registry_active(height) {
+            registered_in_block
+                .get(&tx.from)
+                .cloned()
+                .or_else(|| chain.state.get_pubkey(&tx.from))
+                .ok_or_else(|| {
+                    ValidationError::new(
+                        "E014",
+                        "public key omitted but the sender has no registered key",
+                    )
+                })?
+        } else {
+            return Err(ValidationError::new("E010", "public key is empty"));
+        };
+        rule_signature_with(tx, &pk)?;
+        rule_address_matches_with(tx, &pk)?;
+        if rules::pubkey_registry_active(height) && !tx.public_key.is_empty() {
+            registered_in_block
+                .entry(tx.from.clone())
+                .or_insert_with(|| tx.public_key.clone());
+        }
 
         let base_nonce = overlay_nonces
             .get(&tx.from)
@@ -711,28 +908,11 @@ pub fn validate_block_transactions(
     Ok(())
 }
 
-pub fn rule_block_state_root_nonempty(block: &Block) -> Result<(), ValidationError> {
-    if block.index == 0 {
-        return Ok(());
-    }
-    if block.state_root.is_empty() {
-        return Err(ValidationError::new(
-            "E052",
-            format!("block {} has an empty state root", block.index),
-        ));
-    }
-    if block.state_root.len() != 64 || !block.state_root.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(ValidationError::new(
-            "E052",
-            format!("block {} has a malformed state root", block.index),
-        ));
-    }
-    Ok(())
-}
-
 pub fn rule_block_chainwork(prev: &Block, cur: &Block) -> Result<(), ValidationError> {
     let expected_block_work = Block::compute_work(cur.nbits);
-    let expected_chainwork = prev.chainwork.saturating_add(expected_block_work);
+    let expected_chainwork = prev.chainwork.checked_add(expected_block_work).ok_or_else(|| {
+        ValidationError::new("E051", "cumulative chainwork overflows u128")
+    })?;
     if cur.chainwork != expected_chainwork {
         return Err(ValidationError::new(
             "E051",
@@ -754,13 +934,13 @@ pub fn validate_block(
     rule_block_index_sequential(prev, block)?;
     rule_block_hash_consistent(block)?;
     rule_block_previous_hash(prev, block)?;
+    rule_block_state_root_format(block)?;
     rule_block_merkle_root(block)?;
     rule_block_subsidy(block)?;
     rule_block_total_fees(block)?;
     rule_block_reward(block)?;
     rule_block_coinbase_consistent(block)?;
     rule_mined_for_valid(block, chain)?;
-    rule_block_state_root_nonempty(block)?;
     rule_block_pow(block)?;
     rule_block_tx_count(block)?;
     rule_block_timestamp_monotonic(prev, block)?;
@@ -768,7 +948,7 @@ pub fn validate_block(
     rule_block_nbits(chain, block)?;
     rule_block_chainwork(prev, block)?;
     validate_block_transactions(chain, &block.transactions, block.index)?;
-    
+
     // Verify total supply does not exceed MAX_MONEY after this block
     let new_supply = chain.circulating_supply().checked_add(block.reward)
         .ok_or_else(|| ValidationError::new("E041", "supply overflow"))?;
@@ -782,12 +962,26 @@ pub fn validate_block(
     Ok(())
 }
 
+/// Validate the structural integrity of the stored chain.
+///
+/// This check verifies everything that can be verified from the block
+/// data alone: the genesis block, the block hash, the merkle root, the
+/// proof of work, the reward schedule, the chainwork, and the block
+/// headers. It deliberately does NOT replay transactions, because the
+/// live state reflects the tip of the chain and cannot be used to
+/// validate historical nonce and balance checks. Replaying the
+/// transactions is the job of the reindex path, which rebuilds the
+/// state from genesis and fails on the first invalid transaction.
+///
+/// This mirrors the reference node's behaviour: `verifychain` checks
+/// the chain structure, while a reindex performs the full state
+/// transition.
 pub fn validate_chain(chain: &mut Blockchain) -> Result<(), ValidationError> {
     if chain.chain.is_empty() {
         return Err(ValidationError::new("E040", "chain is empty"));
     }
 
-    let (genesis_txs, genesis_index) = {
+    {
         let genesis = &chain.chain[0];
         rule_genesis(genesis)?;
         rule_genesis_fingerprint(genesis)?;
@@ -796,13 +990,8 @@ pub fn validate_chain(chain: &mut Blockchain) -> Result<(), ValidationError> {
         rule_block_hash_consistent(genesis)?;
         rule_block_merkle_root(genesis)?;
         rule_block_version(genesis)?;
-        (genesis.transactions.clone(), genesis.index)
-    };
-    rule_total_supply(chain)?;
-
-    if !genesis_txs.is_empty() {
-        validate_block_transactions(chain, &genesis_txs, genesis_index)?;
     }
+    rule_total_supply(chain)?;
 
     for i in 1..chain.chain.len() {
         let (prev_hash, prev_index, prev_timestamp, prev_chainwork) = {
@@ -810,11 +999,9 @@ pub fn validate_chain(chain: &mut Blockchain) -> Result<(), ValidationError> {
             (prev.hash.clone(), prev.index, prev.timestamp, prev.chainwork)
         };
         let (
-            _cur_hash,
             cur_index,
             cur_nversion,
             cur_previous_hash,
-            _cur_merkle_root,
             cur_subsidy,
             cur_total_fees,
             cur_reward,
@@ -824,15 +1011,12 @@ pub fn validate_chain(chain: &mut Blockchain) -> Result<(), ValidationError> {
             cur_timestamp,
             cur_tx_count,
             cur_chainwork,
-            cur_transactions,
         ) = {
             let cur = &chain.chain[i];
             (
-                cur.hash.clone(),
                 cur.index,
                 cur.nversion,
                 cur.previous_hash.clone(),
-                cur.merkle_root.clone(),
                 cur.subsidy,
                 cur.total_fees,
                 cur.reward,
@@ -842,7 +1026,6 @@ pub fn validate_chain(chain: &mut Blockchain) -> Result<(), ValidationError> {
                 cur.timestamp,
                 cur.transactions.len(),
                 cur.chainwork,
-                cur.transactions.clone(),
             )
         };
 
@@ -877,17 +1060,15 @@ pub fn validate_chain(chain: &mut Blockchain) -> Result<(), ValidationError> {
                 return Err(ValidationError::new("E038",
                     format!("block {} violates a checkpoint", cur_index)));
             }
-            if cur.state_root.is_empty() || cur.state_root.len() != 64 {
-                return Err(ValidationError::new("E052",
-                    format!("block {} has an empty or malformed state root", cur_index)));
-            }
         }
         let expected_subsidy = Blockchain::calculate_reward(cur_index);
         if cur_subsidy != expected_subsidy {
             return Err(ValidationError::new("E031",
                 format!("subsidy for block {} does not match the era: got {}, expected {}", cur_index, cur_subsidy, expected_subsidy)));
         }
-        let expected_reward = cur_subsidy.saturating_add(cur_total_fees);
+        let expected_reward = cur_subsidy.checked_add(cur_total_fees).ok_or_else(|| {
+            ValidationError::new("E046", "block reward overflow")
+        })?;
         if cur_reward != expected_reward {
             return Err(ValidationError::new("E046",
                 format!("reward for block {} is invalid: got {}, expected {} (subsidy {} + fees {})", cur_index, cur_reward, expected_reward, cur_subsidy, cur_total_fees)));
@@ -931,13 +1112,13 @@ pub fn validate_chain(chain: &mut Blockchain) -> Result<(), ValidationError> {
         }
 
         let expected_block_work = Block::compute_work(cur_nbits);
-        let expected_chainwork = prev_chainwork.saturating_add(expected_block_work);
+        let expected_chainwork = prev_chainwork.checked_add(expected_block_work).ok_or_else(|| {
+            ValidationError::new("E051", "cumulative chainwork overflows u128")
+        })?;
         if cur_chainwork != expected_chainwork {
             return Err(ValidationError::new("E051",
                 format!("chainwork of block {} is invalid: got {}, expected {}", cur_index, cur_chainwork, expected_chainwork)));
         }
-
-        validate_block_transactions(chain, &cur_transactions, cur_index)?;
     }
 
     Ok(())

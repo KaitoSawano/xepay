@@ -30,6 +30,11 @@ pub fn nbits_to_target(nbits: u32) -> [u8; 32] {
         return target;
     }
 
+    // An exponent above 32 does not fit in 256 bits. `32 - exponent` would
+    // underflow and index out of bounds (remote crash on a crafted header).
+    if exponent > 32 {
+        return target;
+    }
     let shift = 32 - exponent;
     if shift + 3 > 32 {
         return target;
@@ -41,7 +46,7 @@ pub fn nbits_to_target(nbits: u32) -> [u8; 32] {
     target
 }
 
-/// Convert nBits to a floating-point difficulty value (similar to Bitcoin).
+/// Convert nBits to a floating-point difficulty value .
 pub fn nbits_to_difficulty(nbits: u32) -> f64 {
     let max_target = nbits_to_target(0x1d00ffff);
     let target = nbits_to_target(nbits);
@@ -84,6 +89,11 @@ pub fn hash_le_target(hash_hex: &str, target: &[u8; 32]) -> bool {
 /// Return whether `hash_hex` meets the target encoded by `nbits`.
 pub fn hash_meets_nbits(hash_hex: &str, nbits: u32) -> bool {
     let target = nbits_to_target(nbits);
+    // A zero target (negative flag, zero mantissa, oversized exponent) is
+    // not a valid difficulty; it must never be satisfiable.
+    if target.iter().all(|&b| b == 0) {
+        return false;
+    }
     hash_le_target(hash_hex, &target)
 }
 
@@ -131,5 +141,26 @@ pub fn mine_interruptible(block: &mut Block, nbits: u32, interrupt: Option<&Atom
             return false;
         }
         block.nonce = block.nonce.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_exponent_does_not_panic() {
+        for nbits in [0x21000001u32, 0xff7fffff, 0x7f123456, 0x20ffffff] {
+            let _ = nbits_to_target(nbits);
+        }
+        assert_eq!(nbits_to_target(0xff123456), [0u8; 32]);
+    }
+
+    #[test]
+    fn zero_target_is_never_met() {
+        let zero_hash = "0".repeat(64);
+        assert!(!hash_meets_nbits(&zero_hash, 0xff123456));
+        assert!(!hash_meets_nbits(&zero_hash, 0x00000000));
+        assert!(!hash_meets_nbits(&zero_hash, 0x1d800001));
     }
 }

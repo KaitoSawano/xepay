@@ -43,3 +43,31 @@ All nodes must enforce the following rules:
 ## Fee-Based Security
 
 As the block subsidy decreases over time due to halving, miners rely on transaction fees to secure the network. XEPAY enforces a minimum relay fee (`MIN_RELAY_FEE_PER_BYTE`) to prevent spam and ensure miners are compensated.
+
+
+## State root (Merkle-trie)
+
+From `rules::state_root_activation_height()` every block header carries
+`state_root`: the root of a hexary Merkle Patricia Trie over all accounts
+(key = SHA3-256(address), leaf value = SHA3-256(RLP(account)), nodes
+RLP-encoded and referenced by SHA3-256 hash, no inlining). The block hash
+from that height covers the header only (merkle root + state root), so
+headers can be verified without transaction bodies (used by `sendheaders`).
+
+A block is accepted only if the root computed after applying it equals the
+declared one. Application is atomic: accounts, undo data and the tip marker
+are committed in one synced LevelDB write; on startup `recover_state`
+replays, rolls back or rebuilds as needed.
+
+Before activation `state_root` must be empty and the legacy hash layout is
+used, so existing blocks remain valid. All nodes must upgrade before the
+activation height (hard fork).
+
+## Public key registry (smaller blocks)
+
+An ML-DSA-65 public key is 1952 bytes, about a third of a transfer. From the
+activation height the first transaction of an address carries its public
+key; the node stores it in the state (part of the state root, undone with the
+block on a reorg). Later transactions of that address leave the key out and are
+verified with the registered key. The signing hash does not cover the key, so
+signatures are unchanged. A transaction that still carries the key is valid.

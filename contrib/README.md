@@ -11,7 +11,7 @@ process.
 
 ## Gitian
 
-Gitian is a deterministic build process used by Bitcoin and Dogecoin to
+Gitian is a deterministic build process used by major proof-of-work networks to
 produce release binaries. Several independent developers build the
 binaries from the same source, sign the results, and the binaries are
 considered safe only if the hashes match.

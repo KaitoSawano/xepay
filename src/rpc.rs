@@ -28,7 +28,8 @@ use tokio::sync::{mpsc, RwLock};
 
 pub const DEFAULT_RPC_ADDR: &str = "127.0.0.1:7554";
 
-pub const DEFAULT_FEE_XEPC: u64 = 100_000;
+/// Default fee: 0.01 XEPC (see `blockchain::DEFAULT_FEE_ALD`).
+pub const DEFAULT_FEE_XEPC: u64 = blockchain::DEFAULT_FEE_ALD;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -130,6 +131,31 @@ pub fn call_at(cfg: &Config, method: &str, params: Vec<Value>) -> std::io::Resul
 
     let resp: RpcResponse = serde_json::from_str(buf.trim()).map_err(std::io::Error::other)?;
     Ok(resp)
+}
+
+/// Call an RPC method and print the response in a human-readable form.
+///
+/// This helper is used by the CLI binary. It sends the request to the
+/// local node, prints the result as pretty JSON when the call succeeds,
+/// and prints the error message when the call fails. It does not
+/// propagate the error to the caller because the CLI is expected to
+/// terminate after the call.
+pub fn call_and_print(method: &str, params: Vec<Value>) {
+    match call(method, params) {
+        Ok(resp) => {
+            if resp.ok {
+                match serde_json::to_string_pretty(&resp.result) {
+                    Ok(pretty) => println!("{}", pretty),
+                    Err(_) => println!("{}", resp.result),
+                }
+            } else {
+                eprintln!("error: {}", resp.error);
+            }
+        }
+        Err(e) => {
+            eprintln!("error: failed to reach the node: {}", e);
+        }
+    }
 }
 
 fn to_coin(amount: u64) -> String {
@@ -395,6 +421,7 @@ impl RpcHandler {
             "decoderawtransaction" => self.m_decoderawtransaction(req),
             "testmempoolaccept" => self.m_testmempoolaccept(req),
             "getmempoolinfo" => self.m_getmempoolinfo(),
+            "estimatefee" => self.m_estimatefee(),
             "validatemempool" => self.m_validatemempool(),
             "getnonce" => self.m_getnonce(req),
 
@@ -605,7 +632,7 @@ impl RpcHandler {
             }
         };
 
-        let c = self.state.chain.blocking_write();
+        let mut c = self.state.chain.blocking_write();
 
         if !validation::is_valid_address(&mining_address, &c) {
             return RpcResponse::err("invalid mining address format");
@@ -619,48 +646,31 @@ impl RpcHandler {
             (prev.hash.clone(), prev.chainwork, c.nbits)
         };
 
-        let mempool_snapshot = c.mempool.clone();
-        let total_fees: u64 = mempool_snapshot.iter().map(|tx| tx.fee).sum();
+        // Transactions are selected and simulated on a throw-away state
+        // batch (the live state is never touched). The same call yields
+        // the post-block state root the miner must commit to.
+        let candidates = c.mempool.clone();
+        let (mempool_snapshot, total_fees, state_root) =
+            match c.build_block_candidate(candidates, &mining_address, next_height, subsidy) {
+                Ok(v) => v,
+                Err(e) => return RpcResponse::err(&format!("template failed: {}", e)),
+            };
         let reward = match subsidy.checked_add(total_fees) {
             Some(v) => v,
             None => return RpcResponse::err("block reward overflow"),
         };
-
-        let mut addresses = c.addresses.clone();
-        if !addresses.contains(&mining_address) {
-            addresses.push(mining_address.clone());
-        }
-        for tx in &mempool_snapshot {
-            if !addresses.contains(&tx.from) {
-                addresses.push(tx.from.clone());
-            }
-            if !addresses.contains(&tx.to) {
-                addresses.push(tx.to.clone());
-            }
-        }
-
-        let state_root = match c.state.simulate_apply(
-            &addresses,
-            &mempool_snapshot,
-            &mining_address,
-            reward,
-            next_height,
-        ) {
-            Ok(root) => hex::encode(root),
-            Err(e) => {
-                return RpcResponse::err(&format!(
-                    "failed to simulate mempool for template: {}",
-                    e
-                ))
-            }
+        let state_root = if crate::consensus::rules::state_root_active(next_height) {
+            state_root
+        } else {
+            String::new()
         };
 
         RpcResponse::ok(json!({
             "height": next_height,
             "previous_hash": prev_hash,
             "previous_chainwork": previous_chainwork.to_string(),
-            "nbits": nbits,
             "state_root": state_root,
+            "nbits": nbits,
             "mining_address": mining_address,
             "reward_xepc": to_coin(reward),
             "reward_ald": to_aldian(reward),
@@ -709,69 +719,19 @@ impl RpcHandler {
             }
         }
 
+        // Full validation, including the strict per-transaction overlay
+        // checks performed by `validate_block_transactions`. The security
+        // comes from the exact reward check, the merkle root, the proof
+        // of work, and the per-transaction nonce, balance, and signature
+        // validation.
         if let Err(e) = validation::validate_block(&mut chain, &prev, &block) {
             return RpcResponse::err(&format!("block rejected: {}", e));
         }
 
-        // Pre-validation of state root simulation to prevent state corruption.
-        let mut addresses = chain.addresses.clone();
-        if !addresses.contains(&block.mined_for) {
-            addresses.push(block.mined_for.clone());
-        }
-        for tx in &block.transactions {
-            if !addresses.contains(&tx.from) {
-                addresses.push(tx.from.clone());
-            }
-            if !addresses.contains(&tx.to) {
-                addresses.push(tx.to.clone());
-            }
-        }
-
-        let simulated_root = match chain.state.simulate_apply(
-            &addresses,
-            &block.transactions,
-            &block.mined_for,
-            block.reward,
-            block.index,
-        ) {
-            Ok(root) => root,
-            Err(e) => {
-                return RpcResponse::err(&format!(
-                    "failed to simulate block for state root validation: {}",
-                    e
-                ))
-            }
-        };
-
-        let simulated_root_hex = hex::encode(simulated_root);
-        if simulated_root_hex != block.state_root {
-            return RpcResponse::err(&format!(
-                "block rejected: state root mismatch (declared {}, simulated {})",
-                block.state_root, simulated_root_hex
-            ));
-        }
-
-        for tx in &block.transactions {
-            if let Err(e) = chain.apply_transaction(tx) {
-                return RpcResponse::err(&format!("failed to apply tx: {}", e));
-            }
-        }
-        if let Err(e) = chain.credit_reward(&block.mined_for, block.reward, block.index) {
-            return RpcResponse::err(&format!("failed to credit reward: {}", e));
-        }
-
-        let actual_root = match chain.state.root_hash() {
-            Ok(root) => hex::encode(root),
-            Err(e) => {
-                return RpcResponse::err(&format!("failed to compute state root: {}", e))
-            }
-        };
-
-        if actual_root != block.state_root {
-            return RpcResponse::err(&format!(
-                "block rejected: state root mismatch (declared {}, computed {})",
-                block.state_root, actual_root
-            ));
+        // Atomic apply: batch, state-root check, single synced write. On
+        // any error nothing was changed.
+        if let Err(e) = chain.connect_block(&block) {
+            return RpcResponse::err(&format!("block rejected: {}", e));
         }
 
         chain.chain.push(block.clone());
@@ -800,7 +760,6 @@ impl RpcHandler {
             "mined_at": block.mined_at,
             "mined_for": block.mined_for,
             "nbits": block.nbits,
-            "state_root": block.state_root,
         }))
     }
 
@@ -899,7 +858,6 @@ impl RpcHandler {
             "hash": block.hash,
             "previous_hash": block.previous_hash,
             "merkle_root": block.merkle_root,
-            "state_root": block.state_root,
             "timestamp": block.timestamp,
             "mined_at": block.mined_at,
             "mined_for": block.mined_for,
@@ -939,7 +897,6 @@ impl RpcHandler {
             "height": block.index,
             "version": block.nversion,
             "merkleroot": block.merkle_root,
-            "state_root": block.state_root,
             "time": block.timestamp,
             "mediantime": block.timestamp,
             "nonce": block.nonce,
@@ -972,15 +929,86 @@ impl RpcHandler {
 
     fn m_getchaintips(&self) -> RpcResponse {
         let chain = self.state.chain.blocking_read();
-        let tip = chain.chain.last().unwrap();
+        let mut tips: Vec<Value> = Vec::new();
 
-        RpcResponse::ok(json!([{
-            "height": chain.height(),
-            "hash": tip.hash,
-            "branchlen": 0,
-            "status": "active",
-            "chainwork": tip.chainwork.to_string(),
-        }]))
+        // The active tip is always reported first.
+        if let Some(tip) = chain.chain.last() {
+            tips.push(json!({
+                "height": tip.index,
+                "hash": tip.hash,
+                "branchlen": 0,
+                "status": "active",
+                "chainwork": tip.chainwork.to_string(),
+            }));
+        }
+
+        // Report every stored side branch tip. A side branch tip is a
+        // stored block whose hash is not referenced as the parent of any
+        // other stored block. The branch length is the number of blocks
+        // between the tip and the first ancestor that is on the active
+        // chain.
+        if let Ok(store) = crate::storage::BlockStore::open_default() {
+            if let Ok(all) = store.all_entries() {
+                // Build a set of every hash that is used as a parent.
+                let mut has_child: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for entry in &all {
+                    if !entry.previous_hash.is_empty() {
+                        has_child.insert(entry.previous_hash.clone());
+                    }
+                }
+
+                // Build a map from hash to entry for ancestor walks.
+                let by_hash: std::collections::HashMap<String, crate::storage::BlockIndexEntry> =
+                    all.iter().map(|e| (e.hash.clone(), e.clone())).collect();
+
+                for entry in &all {
+                    if entry.status != crate::storage::BlockStatus::ValidFork {
+                        continue;
+                    }
+                    if has_child.contains(&entry.hash) {
+                        continue;
+                    }
+
+                    // Walk back until we reach a block on the active
+                    // chain, counting the branch length.
+                    let mut branchlen = 0u64;
+                    let mut cursor = Some(entry.clone());
+                    let mut reaches_active = false;
+                    while let Some(current) = cursor {
+                        if chain.chain.iter().any(|b| b.hash == current.hash) {
+                            reaches_active = true;
+                            break;
+                        }
+                        branchlen += 1;
+                        cursor = by_hash.get(&current.previous_hash).cloned();
+                    }
+
+                    if !reaches_active {
+                        // Orphan branch whose ancestor is not on the
+                        // active chain. Report it as an unknown fork.
+                        tips.push(json!({
+                            "height": entry.height,
+                            "hash": entry.hash,
+                            "branchlen": branchlen,
+                            "status": "unknown-fork",
+                            "chainwork": entry.chainwork.to_string(),
+                        }));
+                        continue;
+                    }
+
+                    tips.push(json!({
+                        "height": entry.height,
+                        "hash": entry.hash,
+                        "branchlen": branchlen,
+                        "status": "valid-fork",
+                        "chainwork": entry.chainwork.to_string(),
+                    }));
+                }
+            }
+        }
+
+        RpcResponse::ok(json!(tips))
     }
 
     fn m_getgenesishash(&self) -> RpcResponse {
@@ -1002,7 +1030,6 @@ impl RpcHandler {
                 "mined_at": g.mined_at,
                 "previous_hash": g.previous_hash,
                 "merkle_root": g.merkle_root,
-                "state_root": g.state_root,
                 "nonce": g.nonce,
                 "nbits": g.nbits,
                 "reward_xepc": to_coin(g.reward),
@@ -1245,6 +1272,28 @@ impl RpcHandler {
             "avg_fee_ald": to_aldian(avg_fee),
             "default_fee_xepc": to_coin(DEFAULT_FEE_XEPC),
             "default_fee_ald": to_aldian(DEFAULT_FEE_XEPC),
+            "max_txs": blockchain::MEMPOOL_MAX_TXS,
+            "block_capacity_txs": crate::consensus::rules::MAX_TX_PER_BLOCK,
+            "next_block_fee_rate_ald_per_byte": chain.next_block_fee_rate(),
+        }))
+    }
+
+    /// Fee estimate (`estimatefee`): the default 0.01 XEPC
+    /// while the next block has room, higher when the mempool is congested.
+    fn m_estimatefee(&self) -> RpcResponse {
+        let chain = self.state.chain.blocking_read();
+        let rate = chain.next_block_fee_rate();
+        let fee = chain.suggested_fee(blockchain::TYPICAL_TX_SIZE_BYTES);
+        RpcResponse::ok(json!({
+            "default_fee_xepc": to_coin(DEFAULT_FEE_XEPC),
+            "default_fee_ald": to_aldian(DEFAULT_FEE_XEPC),
+            "next_block_fee_rate_ald_per_byte": rate,
+            "suggested_fee_xepc": to_coin(fee),
+            "suggested_fee_ald": to_aldian(fee),
+            "typical_tx_size_bytes": blockchain::TYPICAL_TX_SIZE_BYTES,
+            "mempool_txs": chain.mempool.len(),
+            "block_capacity_txs": crate::consensus::rules::MAX_TX_PER_BLOCK,
+            "congested": rate > 0,
         }))
     }
 
@@ -1309,40 +1358,16 @@ impl RpcHandler {
                     return RpcResponse::err("max supply reached");
                 }
 
-                let all_txs = std::mem::take(&mut chain.mempool);
-                chain.mempool_timestamps.clear();
-                let mut valid_txs = Vec::new();
-
-                for tx in all_txs {
-                    if let Err(e) = validation::validate_transaction(&chain, &tx) {
-                        println!("[mempool] Rejected invalid tx {} during mining: {}", tx.txid, e);
-                        return RpcResponse::err(&format!("transaction validation failed: {}", e));
-                    }
-                    valid_txs.push(tx);
-                }
-
-                for tx in &valid_txs {
-                    if let Err(e) = chain.apply_and_execute_transaction(tx) {
-                        return RpcResponse::err(&format!("failed to apply tx: {}", e));
-                    }
-                }
-
-                let total_fees = valid_txs.iter().map(|tx| tx.fee).sum::<u64>();
-
-                let reward = subsidy
-                    .checked_add(total_fees)
-                    .expect("reward overflow should be impossible");
-
-                if let Err(e) = chain.credit_reward(&addr, reward, next_index) {
-                    return RpcResponse::err(&format!("failed to credit reward: {}", e));
-                }
-
-                let state_root = match chain.state.root_hash() {
-                    Ok(root) => hex::encode(root),
-                    Err(e) => {
-                        return RpcResponse::err(&format!("failed to compute state root: {}", e));
-                    }
-                };
+                // Selection and the state root are computed on a throw-away
+                // batch. The live state and the mempool stay untouched
+                // while the (long) proof of work runs, so an interrupt or
+                // crash cannot leave a half-applied block behind.
+                let candidates = chain.mempool.clone();
+                let (valid_txs, total_fees, root) =
+                    match chain.build_block_candidate(candidates, &addr, next_index, subsidy) {
+                        Ok(v) => v,
+                        Err(e) => return RpcResponse::err(&format!("failed to build block: {}", e)),
+                    };
 
                 (
                     next_index,
@@ -1352,7 +1377,7 @@ impl RpcHandler {
                     valid_txs,
                     prev.chainwork,
                     total_fees,
-                    state_root,
+                    root,
                 )
             };
 
@@ -1364,10 +1389,9 @@ impl RpcHandler {
                 nbits,
                 valid_txs,
                 addr.clone(),
-                state_root,
                 previous_chainwork,
             ) {
-                Ok(b) => b,
+                Ok(b) => b.with_state_root(state_root),
                 Err(e) => {
                     return RpcResponse::err(&format!("failed to create block: {}", e));
                 }
@@ -1380,6 +1404,14 @@ impl RpcHandler {
 
             {
                 let mut chain = self.state.chain.blocking_write();
+                if chain.chain.last().map(|t| t.hash.as_str()) != Some(block.previous_hash.as_str()) {
+                    println!("[rpc] tip changed while mining; discarding block");
+                    continue;
+                }
+                if let Err(e) = chain.connect_block(&block) {
+                    return RpcResponse::err(&format!("block rejected: {}", e));
+                }
+                chain.mempool.retain(|t| !block.transactions.iter().any(|b| b.txid == t.txid));
                 chain.chain.push(block.clone());
                 chain.adjust_difficulty();
                 block.log_add_to_wallet();
@@ -1437,21 +1469,18 @@ impl RpcHandler {
 
         // Estimate transaction size based on the new raw byte format.
         // 2 inputs (from/to) + amount + fee + nonce + signature + public key + overhead.
-        let estimated_tx_size: u64 = 5_400; 
-        
+        let estimated_tx_size: u64 = 5_400;
+
         let fee: u64 = if let Some(custom) = req.params.get(3).and_then(|v| v.as_u64()) {
             if custom == 0 {
                 return RpcResponse::err("fee must be greater than zero");
             }
             custom
         } else {
-            // Ask the chain for the current dynamic minimum fee
-            let mut chain = self.state.chain.blocking_write();
-            let dynamic_min_fee_rate = chain.current_min_fee_per_byte();
-            drop(chain);
-            
-            // Calculate fee based on dynamic rate and estimated size
-            (dynamic_min_fee_rate * estimated_tx_size).max(DEFAULT_FEE_XEPC)
+            // 0.01 XEPC by default; rises above it while the mempool has
+            // a backlog of more than one block (fee market).
+            let chain = self.state.chain.blocking_read();
+            chain.suggested_fee(estimated_tx_size)
         };
 
         let amount_ald: u64 = if is_sendall {
@@ -1523,7 +1552,7 @@ impl RpcHandler {
             let chain = self.state.chain.blocking_read();
             let height = chain.height();
             let bal = chain.mature_balance_at(&from_address, height);
-            
+
             // FIX: Use checked_sub to prevent underflow if bal <= fee
             match bal.checked_sub(fee) {
                 Some(v) if v > 0 => v,
@@ -1562,7 +1591,15 @@ impl RpcHandler {
         };
 
         let mut tx = Transaction::new(&entry.address, &to, amount_ald, fee, nonce);
-        if let Err(e) = tx.sign(&entry.secret) {
+        // Leave the public key out when the sender's key is already
+        // registered on chain (smaller transaction, smaller blockchain).
+        let include_key = {
+            let c = self.state.chain.blocking_read();
+            let next_h = c.height().saturating_add(1);
+            !(crate::consensus::rules::pubkey_registry_active(next_h)
+                && c.state.get_pubkey(&entry.address).is_some())
+        };
+        if let Err(e) = tx.sign_opt(&entry.secret, include_key) {
             return RpcResponse::err(&format!("failed to sign: {}", e));
         }
         let txid = tx.txid.clone();
@@ -1668,11 +1705,9 @@ impl RpcHandler {
             }
             custom
         } else {
-            let mut chain = self.state.chain.blocking_write();
-            let rate = chain.current_min_fee_per_byte();
-            drop(chain);
-            let estimated_size = 5_400 + message.len() as u64;
-            (rate * estimated_size).max(DEFAULT_FEE_XEPC)
+            let chain = self.state.chain.blocking_read();
+            let estimated_size = 5_400u64.saturating_add(message.len() as u64);
+            chain.suggested_fee(estimated_size)
         };
 
         let entry = match wallet.get_entry(&from_address) {
@@ -1690,7 +1725,15 @@ impl RpcHandler {
             Err(e) => return RpcResponse::err(&format!("failed to build message tx: {}", e)),
         };
 
-        if let Err(e) = tx.sign(&entry.secret) {
+        // Leave the public key out when the sender's key is already
+        // registered on chain (smaller transaction, smaller blockchain).
+        let include_key = {
+            let c = self.state.chain.blocking_read();
+            let next_h = c.height().saturating_add(1);
+            !(crate::consensus::rules::pubkey_registry_active(next_h)
+                && c.state.get_pubkey(&entry.address).is_some())
+        };
+        if let Err(e) = tx.sign_opt(&entry.secret, include_key) {
             return RpcResponse::err(&format!("failed to sign: {}", e));
         }
         let txid = tx.txid.clone();
@@ -2112,7 +2155,6 @@ fn m_importprivkey(req: &RpcRequest) -> RpcResponse {
             "legacy_address": legacy_addr,
             "bech32_address": bech32_addr,
             "public_key": public_key_hex,
-            "message": "private key imported successfully for both Legacy and Bech32 formats",
         })),
         Err(e) => RpcResponse::err(&format!("failed to save wallet: {}", e)),
     }
@@ -2129,18 +2171,23 @@ fn m_encryptwallet(req: &RpcRequest) -> RpcResponse {
         Err(_) => return RpcResponse::err("wallet not found"),
     };
 
-    if let Err(e) = w.encrypt(&pass) {
-        return RpcResponse::err(&format!("failed to encrypt wallet: {}", e));
+    if w.encrypted {
+        return RpcResponse::err("wallet is already encrypted");
     }
 
-    match w.save_default() {
-        Ok(_) => RpcResponse::ok(json!({"message": "wallet encrypted successfully"})),
-        Err(e) => RpcResponse::err(&format!("failed to save wallet: {}", e)),
+    match w.encrypt(&pass) {
+        Ok(_) => match w.save_default() {
+            Ok(_) => RpcResponse::ok(json!({
+                "message": "wallet encrypted successfully",
+            })),
+            Err(e) => RpcResponse::err(&format!("failed to save encrypted wallet: {}", e)),
+        },
+        Err(e) => RpcResponse::err(&format!("encryption failed: {}", e)),
     }
 }
 
 fn m_getaddressinfo(req: &RpcRequest) -> RpcResponse {
-    let target = match req.params.first().and_then(|v| v.as_str()) {
+    let addr = match req.params.first().and_then(|v| v.as_str()) {
         Some(a) => a.to_string(),
         None => return RpcResponse::err("getaddressinfo requires an address"),
     };
@@ -2150,28 +2197,29 @@ fn m_getaddressinfo(req: &RpcRequest) -> RpcResponse {
         Err(_) => return RpcResponse::err("wallet not found"),
     };
 
-    let entry = w.get_entry(&target);
-
-    RpcResponse::ok(json!({
-        "address": target,
-        "ismine": entry.is_some(),
-        "label": entry.map(|e| e.label.clone()).unwrap_or_default(),
-        "public_key": entry.map(|e| e.public_key.clone()).unwrap_or_default(),
-        "created_at": entry.map(|e| e.created_at).unwrap_or(0),
-    }))
+    match w.get_entry(&addr) {
+        Some(entry) => RpcResponse::ok(json!({
+            "address": entry.address,
+            "public_key": entry.public_key,
+            "label": entry.label,
+            "created_at": entry.created_at,
+            "in_wallet": true,
+        })),
+        None => RpcResponse::ok(json!({
+            "address": addr,
+            "in_wallet": false,
+        })),
+    }
 }
 
 fn m_setlabel(req: &RpcRequest) -> RpcResponse {
-    if req.params.len() < 2 {
-        return RpcResponse::err("setlabel requires an address and a label");
-    }
-    let target = match req.params[0].as_str() {
+    let addr = match req.params.first().and_then(|v| v.as_str()) {
         Some(a) => a.to_string(),
-        None => return RpcResponse::err("invalid address"),
+        None => return RpcResponse::err("setlabel requires an address"),
     };
-    let label = match req.params[1].as_str() {
+    let label = match req.params.get(1).and_then(|v| v.as_str()) {
         Some(l) => l.to_string(),
-        None => return RpcResponse::err("invalid label"),
+        None => return RpcResponse::err("setlabel requires a label"),
     };
 
     let mut w = match Wallet::load_default() {
@@ -2179,26 +2227,22 @@ fn m_setlabel(req: &RpcRequest) -> RpcResponse {
         Err(_) => return RpcResponse::err("wallet not found"),
     };
 
-    let mut found = false;
-    for e in w.entries.iter_mut() {
-        if e.address == target {
-            e.label = label.clone();
-            found = true;
-            break;
+    if w.encrypted {
+        return RpcResponse::err("wallet is encrypted. Use walletpassphrase to unlock it first.");
+    }
+
+    match w.get_entry_mut(&addr) {
+        Some(entry) => {
+            entry.label = label.clone();
+            match w.save_default() {
+                Ok(_) => RpcResponse::ok(json!({
+                    "address": addr,
+                    "label": label,
+                })),
+                Err(e) => RpcResponse::err(&format!("failed to save wallet: {}", e)),
+            }
         }
-    }
-
-    if !found {
-        return RpcResponse::err("address not found in wallet");
-    }
-
-    match w.save_default() {
-        Ok(_) => RpcResponse::ok(json!({
-            "address": target,
-            "label": label,
-            "message": "label updated successfully",
-        })),
-        Err(e) => RpcResponse::err(&format!("failed to save wallet: {}", e)),
+        None => RpcResponse::err("address not found in wallet"),
     }
 }
 
@@ -2208,19 +2252,17 @@ fn m_backupwallet(req: &RpcRequest) -> RpcResponse {
         None => return RpcResponse::err("backupwallet requires a destination path"),
     };
 
-    let src = datadir::as_str(&datadir::wallet_path());
-
-    if !std::path::Path::new(&src).exists() {
-        return RpcResponse::err("wallet file not found");
+    let src = datadir::wallet_path();
+    if !src.exists() {
+        return RpcResponse::err("wallet file does not exist");
     }
 
     match std::fs::copy(&src, &dest) {
         Ok(_) => RpcResponse::ok(json!({
-            "source": src,
+            "source": datadir::as_str(&src),
             "destination": dest,
-            "message": "wallet backed up successfully",
         })),
-        Err(e) => RpcResponse::err(&format!("failed to backup wallet: {}", e)),
+        Err(e) => RpcResponse::err(&format!("backup failed: {}", e)),
     }
 }
 
@@ -2229,18 +2271,13 @@ fn m_getaddtowallet() -> RpcResponse {
         Ok(w) => w,
         Err(_) => return RpcResponse::err("wallet not found"),
     };
-    let entry = match w.default_address() {
-        Some(e) => e,
-        None => return RpcResponse::err("wallet has no addresses"),
-    };
-    let mut cfg = Config::load_or_default();
-    cfg.mining_address = entry.address.clone();
-    match cfg.save_default() {
-        Ok(_) => RpcResponse::ok(json!({
-            "mining_address": entry.address,
-            "config_file": Config::default_path(),
+
+    match w.default_address() {
+        Some(entry) => RpcResponse::ok(json!({
+            "address": entry.address,
+            "label": entry.label,
         })),
-        Err(e) => RpcResponse::err(&format!("failed to save config: {}", e)),
+        None => RpcResponse::err("wallet has no addresses"),
     }
 }
 
@@ -2249,19 +2286,10 @@ fn m_getaddtoaddress(req: &RpcRequest) -> RpcResponse {
         Some(a) => a.to_string(),
         None => return RpcResponse::err("getaddtoaddress requires an address"),
     };
-    let chain = Blockchain::new();
-    if !validation::is_valid_address(&addr, &chain) {
-        return RpcResponse::err("invalid address format");
-    }
-    let mut cfg = Config::load_or_default();
-    cfg.mining_address = addr.clone();
-    match cfg.save_default() {
-        Ok(_) => RpcResponse::ok(json!({
-            "mining_address": addr,
-            "config_file": Config::default_path(),
-        })),
-        Err(e) => RpcResponse::err(&format!("failed to save config: {}", e)),
-    }
+
+    RpcResponse::ok(json!({
+        "mining_address": addr,
+    }))
 }
 
 fn write_http_response(
@@ -2269,32 +2297,19 @@ fn write_http_response(
     status: u16,
     resp: &RpcResponse,
 ) -> std::io::Result<()> {
-    let body = serde_json::to_string(resp).unwrap();
-    let status_text = if status == 200 { "OK" } else { "Error" };
-    let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-        status,
-        status_text,
-        body.len(),
-        body
+    let body = serde_json::to_string(resp).unwrap_or_else(|_| "{}".to_string());
+    let status_text = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        _ => "Internal Server Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status, status_text, body.len()
     );
-    stream.write_all(response.as_bytes())?;
-    stream.flush()
-}
-
-pub fn call_and_print(method: &str, params: Vec<Value>) {
-    match call(method, params) {
-        Ok(resp) => {
-            if resp.ok {
-                println!("{}", serde_json::to_string_pretty(&resp.result).unwrap());
-            } else {
-                println!("error: {}", resp.error);
-            }
-        }
-        Err(e) => {
-            let cfg = Config::load_or_default();
-            println!("[rpc] cannot connect to node at {}: {}", cfg.rpc_addr, e);
-            println!("[rpc] start xepayd first.");
-        }
-    }
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()?;
+    Ok(())
 }

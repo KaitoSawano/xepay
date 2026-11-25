@@ -13,6 +13,8 @@ use crate::consensus::genesis;
 use crate::consensus::spec;
 use crate::datadir;
 use crate::storage::Account;
+use crate::storage::block_index::BlockStatus;
+use crate::storage::BlockStore;
 use crate::validation;
 
 pub const BLOCKS_PER_FILE: usize = 1000;
@@ -20,33 +22,44 @@ pub const BLOCKS_PER_FILE: usize = 1000;
 /// Persist the chain to disk.
 ///
 /// The order of operations is important:
-///   1. Flush the state database so that `root_hash.txt` is written.
-///   2. Save the blocks, mempool, and state snapshot.
+///   1. Flush the state database so that every pending write reaches
+///      the backing store.
+///   2. Save the mempool and state snapshot.
+///   3. Persist every block that is not yet in the append-only block store.
 ///
-/// Step 1 must happen before step 2 so that the state root committed in
-/// the tip block always has a corresponding `root_hash.txt` on disk.
-/// This mirrors the order used by reference node implementations, which
-/// flush the state to disk before persisting the block index.
-///
-/// # Signature
-///
-/// `chain` is taken as `&mut` because `StateDB::flush()` requires
-/// `&mut self`. The alternative — opening a second `StateDB` instance
-/// on the same path — is rejected by the underlying database, which
-/// holds an exclusive lock on the directory.
+/// Blocks are normally written to disk by `save_block_only` as soon as they
+/// are accepted through P2P, but blocks produced by the local miner
+/// (`generatetoaddress`) or submitted through RPC (`submitblock`) never go
+/// through that path. This function closes the gap: it walks the in-memory
+/// chain and appends any missing block to the block store. `write_block` is
+/// idempotent, so calling it on every save is safe.
 pub fn save_chain(chain: &mut Blockchain) -> std::io::Result<()> {
     datadir::ensure_dirs()?;
 
-    // Step 1: flush the state database so that root_hash.txt is written.
+    // Step 1: flush the state database so that every pending write
+    // reaches the backing store.
     chain
         .state
         .flush()
         .map_err(|e| Error::other(format!("failed to flush state: {}", e)))?;
 
-    // Step 2: persist blocks, mempool, and the state snapshot.
-    save_blocks(chain)?;
+    // Step 2: persist mempool and the state snapshot.
     save_mempool(&chain.mempool)?;
     save_state_snapshot(chain)?;
+
+    // Step 3: persist every block to the append-only block store.
+    // `write_block` is idempotent, so re-writing already-stored blocks
+    // is harmless and guarantees that locally mined blocks are persisted.
+    if let Ok(store) = BlockStore::open_default() {
+        for block in &chain.chain {
+            if let Err(e) = store.write_block(block, BlockStatus::Active) {
+                eprintln!(
+                    "[storage] WARNING: failed to persist block {}: {}",
+                    block.index, e
+                );
+            }
+        }
+    }
 
     Ok(())
 }
@@ -54,32 +67,85 @@ pub fn save_chain(chain: &mut Blockchain) -> std::io::Result<()> {
 pub fn load_chain() -> std::io::Result<Blockchain> {
     let db_path = datadir::state_db_path();
 
-    let mut blocks = load_blocks()?;
+    let store = BlockStore::open_default()
+        .map_err(|e| Error::other(format!("failed to open block store: {}", e)))?;
+
+    let mut blocks = store
+        .all_blocks()
+        .map_err(|e| Error::other(format!("failed to read blocks: {}", e)))?;
+
+    let expected_genesis_hash =
+        genesis::expected_genesis_hash_for(spec::current_network());
+
+    // If the block store does not start with genesis, try to find it
+    // among the stored blocks and prepend it. This handles datadirs that
+    // were created by older versions of the code, which never persisted
+    // the genesis block to the append-only store.
+    if !blocks.is_empty()
+        && (blocks[0].index != 0 || blocks[0].hash != expected_genesis_hash)
+    {
+        if let Some(pos) = blocks
+            .iter()
+            .position(|b| b.index == 0 && b.hash == expected_genesis_hash)
+        {
+            let genesis_block = blocks.remove(pos);
+            blocks.insert(0, genesis_block);
+            if let Err(e) = store.write_block(&blocks[0], BlockStatus::Active) {
+                eprintln!(
+                    "[storage] WARNING: failed to persist recovered genesis block: {}",
+                    e
+                );
+            }
+        }
+    }
+
+    // Fallback: if the block index is empty (for example, because the
+    // datadir was created before the append-only block store was
+    // introduced), read blocks from the legacy whole-Vec files and
+    // re-index them into the block store so that future starts are fast.
+    if blocks.is_empty() {
+        let legacy = load_blocks()?;
+        if !legacy.is_empty() {
+            for block in &legacy {
+                let _ = store.write_block(block, BlockStatus::Active);
+            }
+            blocks = legacy;
+        }
+    }
+
     if blocks.is_empty() {
         return Ok(Blockchain::new());
     }
 
+    // If the stored chain still does not start with genesis, reconstruct
+    // the genesis block from the compiled-in parameters and prepend it.
+    // This is safe because the genesis block is deterministic and the
+    // first stored block must extend it. Datadirs created before the
+    // genesis block was persisted to the block store fall into this
+    // branch and are recovered without requiring a full reindex.
     if blocks[0].index != 0 {
-        return Err(Error::other(
-            "consensus failure: the first block on disk is not the genesis block.",
-        ));
+        let genesis_block = Block::genesis();
+        if blocks[0].index == 1
+            && blocks[0].previous_hash == genesis_block.hash
+            && genesis_block.hash == expected_genesis_hash
+        {
+            if let Err(e) = store.write_block(&genesis_block, BlockStatus::Active) {
+                eprintln!(
+                    "[storage] WARNING: failed to persist reconstructed genesis block: {}",
+                    e
+                );
+            }
+            blocks.insert(0, genesis_block);
+        } else {
+            return Err(Error::other(
+                "consensus failure: the first block on disk is not the genesis block.",
+            ));
+        }
     }
     if blocks[0].previous_hash != crate::consensus::rules::ZERO_HASH {
         return Err(Error::other(
             "consensus failure: the genesis block previous_hash is not zero.",
         ));
-    }
-
-    // FIX: Force the genesis block's state_root to be empty and recompute
-    // its hash. The genesis block was originally mined with an empty
-    // state_root, and its hash must match EXPECTED_GENESIS_HASH. An older
-    // version of the code accidentally filled in the genesis state_root
-    // after initialization, which made the on-disk hash inconsistent
-    // with the recomputed hash. This fix restores consistency without
-    // requiring a reindex.
-    if let Some(genesis) = blocks.first_mut() {
-        genesis.state_root = String::new();
-        genesis.hash = genesis.calculate_hash();
     }
 
     // ------------------------------------------------------------------
@@ -94,8 +160,6 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
     // This check mirrors the behaviour of reference node implementations,
     // which refuse to start when the on-disk genesis block does not match
     // the consensus parameters compiled into the binary.
-    let expected_genesis_hash =
-        genesis::expected_genesis_hash_for(spec::current_network());
     if blocks[0].hash != expected_genesis_hash {
         return Err(Error::other(format!(
             "consensus failure: the genesis block on disk (hash {}) does not match \
@@ -120,14 +184,20 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
     if reindex_requested {
         eprintln!("[node] Manual reindex requested. Deleting state database...");
         let _ = std::fs::remove_dir_all(&db_path);
-
-        // Delete root_hash.txt so that the trie starts from empty.
-        let root_path = datadir::chainstate_dir().join("root_hash.txt");
-        let _ = std::fs::remove_file(root_path);
+        let _ = crate::storage::undo::delete_all();
     }
 
-    let state = crate::storage::StateDB::open(&db_path)
-        .map_err(|e| Error::other(format!("failed to open state db: {}", e)))?;
+    // A corrupt state database is not fatal: it is derived data, so it is
+    // wiped and rebuilt from the block store.
+    let state = match crate::storage::StateDB::open(&db_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[node] state db unreadable ({}); recreating", e);
+            let _ = std::fs::remove_dir_all(&db_path);
+            crate::storage::StateDB::open(&db_path)
+                .map_err(|e| Error::other(format!("failed to open state db: {}", e)))?
+        }
+    };
 
     let mut chain = Blockchain {
         chain: blocks,
@@ -140,122 +210,280 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
         state,
     };
 
-    if reindex_requested {
-        eprintln!("[node] Rebuilding state from block history...");
-        if let Err(e) = rebuild_state_from_blocks(&mut chain) {
-            eprintln!("[node] FATAL: Reindex failed: {}", e);
-            std::process::exit(1);
-        }
+    // Populate the address list from the state snapshot and from the
+    // block history. The address list is used by GetStateRange to serve
+    // accounts to peers during fast sync, so it must be complete even if
+    // the snapshot file is missing or empty.
+    chain.addresses.push("GENESIS".to_string());
 
-        // Flush after reindex so that the root hash is persisted.
-        if let Err(e) = chain.state.flush() {
-            eprintln!("[node] FATAL: Failed to flush state after reindex: {}", e);
-            std::process::exit(1);
+    let snapshot_path = datadir::chainstate_dir().join("state_snapshot.json");
+    if let Ok(data) = std::fs::read_to_string(&snapshot_path) {
+        if let Ok(map) =
+            serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(&data)
+        {
+            for addr in map.keys() {
+                if !chain.addresses.contains(addr) {
+                    chain.addresses.push(addr.clone());
+                }
+            }
         }
+    }
 
-        eprintln!("[node] Reindex successful! State fully rebuilt from blocks.");
+    // Always walk the block history to recover addresses that are not
+    // present in the snapshot. This is cheap because the chain is
+    // already loaded in memory.
+    for block in chain.chain.iter() {
+        if !block.mined_for.is_empty() && !chain.addresses.contains(&block.mined_for) {
+            chain.addresses.push(block.mined_for.clone());
+        }
+        for tx in &block.transactions {
+            if validation::is_special_tx(tx) {
+                continue;
+            }
+            if !chain.addresses.contains(&tx.from) {
+                chain.addresses.push(tx.from.clone());
+            }
+            if !chain.addresses.contains(&tx.to) {
+                chain.addresses.push(tx.to.clone());
+            }
+        }
+    }
+
+    println!(
+        "[node] loaded {} addresses from state snapshot and block history",
+        chain.addresses.len()
+    );
+
+    // Always verify that the on-disk state matches the chain tip. If it
+    // does not, rebuild the state from the block history. This handles
+    // three cases that all look the same to the node:
+    //   1. The state database was deleted while the block store was kept.
+    //   2. The state database was written by a build that did not flush
+    //      every update, and the process was killed before the flush.
+    //   3. The state database was reset by a reorganization that failed
+    //      halfway through, leaving the chain tip ahead of the state.
+    //
+    // The check runs on every start, not only when the state looks empty,
+    // because an empty-looking state with a non-empty chain is exactly
+    // the failure mode that produced a state that lags the chain tip.
+    // An explicit reindex always replays every block (and verifies each
+    // declared state root); otherwise the state is recovered from its
+    // atomic tip marker.
+    let recovered = if reindex_requested {
+        rebuild_state_from_blocks(&mut chain).map_err(|e| e.to_string())
     } else {
-        // Strict verification: the node refuses to start with an
-        // inconsistent state. The caller (AppInit) decides whether to
-        // exit or prompt the user to run with -reindex.
-        if let Err(e) = verify_state_root(&mut chain) {
-            return Err(Error::other(format!(
-                "state root verification failed: {}. \
-                 The state database is corrupted or out of sync. \
-                 Run with -reindex to rebuild the state from the block history.",
-                e
-            )));
-        }
+        recover_state(&mut chain)
+    };
+    if let Err(e) = recovered {
+        eprintln!("[node] FATAL: state recovery failed: {}", e);
+        std::process::exit(1);
+    }
+
+    if reindex_requested {
+        eprintln!("[node] Reindex complete.");
     }
 
     Ok(chain)
 }
 
-fn rebuild_state_from_blocks(chain: &mut Blockchain) -> std::io::Result<()> {
-    let blocks = chain.chain.clone();
+/// Return true when the on-disk state matches the chain tip.
+///
+/// The check counts the number of distinct addresses that appear in the
+/// chain history, and compares that count with the number of accounts
+/// currently stored in the state database. A state that was rebuilt from
+/// an incomplete block history contains fewer accounts than the chain
+/// requires, even when the reward of the tip block is present.
+///
+/// This is the check that catches the failure mode where the state
+/// contains the reward of the tip block but not the transactions that
+/// came before it: the reward entry is present, but most of the accounts
+/// that the chain history touches are missing.
+fn state_matches_chain_tip(chain: &Blockchain) -> bool {
+    let tip = match chain.chain.last() {
+        Some(t) => t,
+        None => return true,
+    };
 
-    if let Some(genesis_block) = blocks.first() {
-        chain.state.update_account(
-            "GENESIS",
-            &Account {
-                nonce: 0,
-                balance: genesis_block.reward,
-                immature_rewards: Vec::new(),
-                code: Vec::new(),
-                storage: BTreeMap::new(),
-            },
-        ).map_err(Error::other)?;
+    if tip.index == 0 {
+        return true;
     }
 
-    for block in blocks.iter().skip(1) {
-        for tx in &block.transactions {
-            if !validation::is_special_tx(tx) {
-                chain.state.apply_transaction(
-                    &tx.from,
-                    &tx.to,
-                    tx.amount,
-                    tx.fee,
-                    tx.nonce,
-                    block.index,
-                ).map_err(|e| Error::other(format!("Failed to apply tx {}: {}", tx.txid, e)))?;
-            }
+    // Count the distinct addresses that the chain history touches.
+    let mut expected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    expected.insert("GENESIS".to_string());
+    for block in &chain.chain {
+        if !block.mined_for.is_empty() {
+            expected.insert(block.mined_for.clone());
         }
-        chain.state.credit_reward(&block.mined_for, block.reward, block.index)
-            .map_err(|e| Error::other(format!("Failed to credit reward block {}: {}", block.index, e)))?;
+        for tx in &block.transactions {
+            if validation::is_special_tx(tx) {
+                continue;
+            }
+            expected.insert(tx.from.clone());
+            expected.insert(tx.to.clone());
+        }
     }
 
+    let actual = chain.state.account_count();
+    if actual < expected.len() {
+        return false;
+    }
+
+    // Verify that the miner of the tip block has the reward of the tip
+    // block in the state. A state that lags the chain tip will be
+    // missing that entry.
+    match chain.state.get_account(&tip.mined_for) {
+        Ok(Some(acc)) => acc.immature_rewards.contains_key(&tip.index),
+        _ => false,
+    }
+}
+
+fn rebuild_state_from_blocks(chain: &mut Blockchain) -> std::io::Result<()> {
+    rebuild_state_upto(chain, u64::MAX).map_err(Error::other)?;
+    println!(
+        "[node] reindex populated {} addresses",
+        chain.addresses.len()
+    );
     Ok(())
 }
 
-/// Verify that the state database matches the state root committed in the
-/// tip block. Returns an error if the roots do not match.
+/// Rebuild the state by replaying blocks 1..=target_height through the
+/// same atomic `connect_block` used for live blocks. From the activation
+/// height every block's declared state root is verified on the way, so a
+/// reindex doubles as a full consistency check.
+pub fn rebuild_state_upto(chain: &mut Blockchain, target_height: u64) -> Result<(), String> {
+    chain.state.reset()?;
+    // Crash marker: if the process dies during the rebuild, the next
+    // start sees this impossible height and rebuilds again instead of
+    // trusting a half-built state.
+    chain.state.set_tip(&crate::storage::StateTip {
+        height: u64::MAX,
+        hash: "rebuilding".to_string(),
+        state_root: String::new(),
+    })?;
+    let genesis = chain
+        .chain
+        .first()
+        .ok_or_else(|| "chain is empty".to_string())?
+        .clone();
+    chain.state.update_account(
+        "GENESIS",
+        &Account {
+            nonce: 0,
+            balance: genesis.reward,
+            immature_rewards: BTreeMap::new(),
+            code: Vec::new(),
+            storage: BTreeMap::new(),
+        },
+    )?;
+    let end = (target_height.min(usize::MAX as u64) as usize).min(chain.chain.len() - 1);
+    for i in 1..=end {
+        let b = chain.chain[i].clone();
+        chain
+            .connect_block(&b)
+            .map_err(|e| format!("rebuild failed at block {}: {}", b.index, e))?;
+    }
+    if end == 0 {
+        chain.state.set_tip(&crate::storage::StateTip {
+            height: 0,
+            hash: genesis.hash.clone(),
+            state_root: String::new(),
+        })?;
+    }
+    chain.state.flush()
+}
+
+/// Bring the state database in line with the block store after a start.
 ///
-/// This function does NOT call `std::process::exit`. It returns an error
-/// to the caller so that the caller can decide how to handle the
-/// inconsistency (e.g. print a message and exit, or retry with reindex).
-fn verify_state_root(chain: &mut Blockchain) -> std::io::Result<()> {
-    if chain.chain.is_empty() {
+/// The tip marker is written atomically with every block, so after a
+/// crash the state is exactly at some block height:
+///  - same tip: nothing to do (the trie root is re-checked);
+///  - one or more blocks behind: the missing blocks are replayed;
+///  - exactly one block ahead (block saved late): rolled back with undo;
+///  - anything else, or a root mismatch: full rebuild.
+fn recover_state(chain: &mut Blockchain) -> Result<(), String> {
+    let tip = chain.chain.last().cloned().ok_or("chain is empty")?;
+    let st = match chain.state.tip() {
+        Some(t) => t,
+        None => {
+            // State written by an older build (no tip marker).
+            if chain.chain.len() <= 1 || state_matches_chain_tip(chain) {
+                let root = chain.state.state_root();
+                return chain.state.set_tip(&crate::storage::StateTip {
+                    height: tip.index,
+                    hash: tip.hash.clone(),
+                    state_root: root,
+                });
+            }
+            return rebuild_state_upto(chain, u64::MAX);
+        }
+    };
+
+    let root_ok = |chain: &Blockchain, t: &crate::storage::StateTip| -> bool {
+        let computed = chain.state.state_root();
+        computed == t.state_root || !crate::consensus::rules::state_root_active(t.height)
+    };
+
+    if st.height == tip.index {
+        let declared_ok = !crate::consensus::rules::state_root_active(tip.index)
+            || st.state_root == tip.state_root;
+        if st.hash == tip.hash && declared_ok && root_ok(chain, &st) {
+            return Ok(());
+        }
+        eprintln!("[node] state tip/root mismatch at height {}", tip.index);
+        return rebuild_state_upto(chain, u64::MAX);
+    }
+
+    if st.height < tip.index {
+        let known = &chain.chain[st.height as usize];
+        if known.hash != st.hash || !root_ok(chain, &st) {
+            return rebuild_state_upto(chain, u64::MAX);
+        }
+        eprintln!(
+            "[node] state is {} block(s) behind; replaying",
+            tip.index - st.height
+        );
+        for i in (st.height as usize + 1)..chain.chain.len() {
+            let b = chain.chain[i].clone();
+            if chain.connect_block(&b).is_err() {
+                return rebuild_state_upto(chain, u64::MAX);
+            }
+        }
         return Ok(());
     }
 
-    let tip = chain.chain.last().unwrap();
-
-    if tip.state_root.is_empty() {
-        return Ok(());
+    if st.height == tip.index + 1 {
+        let new_tip = crate::storage::StateTip {
+            height: tip.index,
+            hash: tip.hash.clone(),
+            state_root: tip.state_root.clone(),
+        };
+        if chain.state.rollback_block(st.height, &new_tip)? {
+            return Ok(());
+        }
     }
-
-    let current_root = chain
-        .state
-        .root_hash()
-        .map_err(|e| Error::other(format!("failed to compute state root: {}", e)))?;
-
-    let current_root_hex = hex::encode(current_root);
-
-    if current_root_hex != tip.state_root {
-        return Err(Error::other(format!(
-            "state root mismatch at height {}.\nExpected: {}\nGot:      {}",
-            tip.index, tip.state_root, current_root_hex
-        )));
-    }
-
-    Ok(())
+    rebuild_state_upto(chain, u64::MAX)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AccountSnapshot {
     nonce: u64,
     balance: u64,
-    immature_rewards: Vec<(u64, u64)>,
+    /// Immature rewards keyed by height. The snapshot mirrors the
+    /// in-memory account representation so that a snapshot written by an
+    /// older build (which stored a `Vec`) fails to deserialize instead
+    /// of silently producing a different state.
+    immature_rewards: BTreeMap<u64, u64>,
     code: Vec<u8>,
     storage: Vec<(String, String)>,
 }
 
 pub fn save_state_snapshot(chain: &Blockchain) -> std::io::Result<()> {
-    if chain.addresses.len() <= 1 {
-        return Ok(());
-    }
+    // Write the snapshot even if the address list is small, so that
+    // load_chain can recover the addresses from it on the next start.
+    let mut accounts: std::collections::HashMap<String, AccountSnapshot> =
+        std::collections::HashMap::new();
 
-    let mut accounts: std::collections::HashMap<String, AccountSnapshot> = std::collections::HashMap::new();
     for addr in &chain.addresses {
         if let Ok(Some(acc)) = chain.state.get_account(addr) {
             let storage_hex: Vec<(String, String)> = acc
@@ -275,10 +503,16 @@ pub fn save_state_snapshot(chain: &Blockchain) -> std::io::Result<()> {
             );
         }
     }
+
     let json = serde_json::to_string_pretty(&accounts).map_err(Error::other)?;
     std::fs::write(datadir::chainstate_dir().join("state_snapshot.json"), json)
 }
 
+/// Write all blocks in the chain to the legacy whole-Vec block files.
+///
+/// This function is kept for backward compatibility with datadirs
+/// created before the append-only block store was introduced. New
+/// blocks are written by `save_block_only` through the block store.
 pub fn save_blocks(chain: &Blockchain) -> std::io::Result<()> {
     let total = chain.chain.len();
     let mut file_index = 0u32;
@@ -302,6 +536,13 @@ pub fn save_blocks(chain: &Blockchain) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Load all blocks from the legacy whole-Vec block files.
+///
+/// The loader tries the whole-`Vec<Block>` format first, because that is
+/// the format written by `save_blocks` and used by datadirs created
+/// before the append-only block store was introduced. If that fails, it
+/// falls back to the length-prefixed append format written by
+/// `crate::storage::save_block_only`.
 pub fn load_blocks() -> std::io::Result<Vec<Block>> {
     let mut all: Vec<Block> = Vec::new();
     let mut i = 0u32;
@@ -312,15 +553,62 @@ pub fn load_blocks() -> std::io::Result<Vec<Block>> {
             break;
         }
 
-        let mut file = std::fs::File::open(path)?;
+        let mut file = std::fs::File::open(&path)?;
         let mut buffer = Vec::new();
         file.read_to_end(&mut buffer)?;
 
-        let mut chunk: Vec<Block> = bincode::deserialize(&buffer)
-            .map_err(|e| Error::other(format!("bincode deserialize error: {}", e)))?;
+        if buffer.is_empty() {
+            i += 1;
+            continue;
+        }
 
-        all.append(&mut chunk);
-        i += 1;
+        // Try the whole-Vec format first.
+        match bincode::deserialize::<Vec<Block>>(&buffer) {
+            Ok(mut chunk) => {
+                all.append(&mut chunk);
+                i += 1;
+                continue;
+            }
+            Err(_) => {}
+        }
+
+        // Fall back to the length-prefixed append format.
+        let mut offset = 0usize;
+        let mut ok = true;
+        let mut blocks = Vec::new();
+        while offset + 4 <= buffer.len() {
+            let len_bytes = &buffer[offset..offset + 4];
+            let len = u32::from_le_bytes([
+                len_bytes[0],
+                len_bytes[1],
+                len_bytes[2],
+                len_bytes[3],
+            ]) as usize;
+            offset += 4;
+            if offset.checked_add(len).map_or(true, |end| end > buffer.len()) {
+                ok = false;
+                break;
+            }
+            match Block::from_bincode(&buffer[offset..offset + len]) {
+                Ok(b) => blocks.push(b),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+            offset += len;
+        }
+
+        if ok && !blocks.is_empty() {
+            all.extend(blocks);
+            i += 1;
+            continue;
+        }
+
+        return Err(Error::other(format!(
+            "bincode deserialize error in {}",
+            path.display()
+        )));
     }
     Ok(all)
 }

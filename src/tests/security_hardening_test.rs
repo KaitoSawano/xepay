@@ -159,10 +159,10 @@ fn reorg_with_missing_state_root_is_rejected() {
             chain.nbits,
             Vec::new(),
             "xreg1q4t3vtam8l8lz8hzr9fwakycgrm2c2z89yg7n0n".to_string(),
-            "00".repeat(32),
             genesis.chainwork,
         )
-        .expect("failed to create block1");
+        .expect("failed to create block1")
+        .with_state_root("00".repeat(32));
         block1.hash = block1.calculate_hash();
         chain.chain.push(block1.clone());
 
@@ -175,10 +175,10 @@ fn reorg_with_missing_state_root_is_rejected() {
             chain.nbits,
             Vec::new(),
             "xreg1q4t3vtam8l8lz8hzr9fwakycgrm2c2z89yg7n0n".to_string(),
-            "00".repeat(32),
             block1.chainwork,
         )
-        .expect("failed to create block2");
+        .expect("failed to create block2")
+        .with_state_root("00".repeat(32));
 
         // Corrupt block1's state_root to simulate disk corruption.
         chain.chain[1].state_root = String::new();

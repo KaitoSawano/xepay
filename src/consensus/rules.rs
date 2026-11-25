@@ -45,3 +45,41 @@ pub const MIN_MESSAGE_AMOUNT: u64 = 1;
 pub fn max_tx_per_block() -> usize {
     MAX_TX_PER_BLOCK // Return the constant value.
 }
+
+// ----------------------------------------------------------------------
+// State root (Merkle-trie) activation
+// ----------------------------------------------------------------------
+
+/// Height from which block headers commit to the post-block state root.
+/// Blocks below this height keep the legacy hash layout, so the existing
+/// chain and the genesis hashes stay valid.
+///
+/// [IMPORTANT] The mainnet value MUST be set above the current tip plus a
+/// safety margin before release, and every node must upgrade before it.
+pub const STATE_ROOT_ACTIVATION_MAIN: u64 = 50_000;
+pub const STATE_ROOT_ACTIVATION_TEST: u64 = 1;
+pub const STATE_ROOT_ACTIVATION_REGTEST: u64 = 1;
+
+pub fn state_root_activation_height() -> u64 {
+    use crate::consensus::spec::{self, Network};
+    match spec::current_network() {
+        Network::Main => STATE_ROOT_ACTIVATION_MAIN,
+        Network::Test => STATE_ROOT_ACTIVATION_TEST,
+        Network::Regtest => STATE_ROOT_ACTIVATION_REGTEST,
+    }
+}
+
+/// True when a block at `height` must carry a valid `state_root`.
+pub fn state_root_active(height: u64) -> bool {
+    height >= state_root_activation_height()
+}
+
+/// True when transactions may omit their public key if the sender's key
+/// is already registered on chain (saves ~1.9 KB per transaction).
+/// Uses the same activation height as the state root: one hard fork.
+pub fn pubkey_registry_active(height: u64) -> bool {
+    state_root_active(height)
+}
+
+/// Number of blocks for which undo data is kept in the state database.
+pub const UNDO_RETENTION: u64 = 1_000;

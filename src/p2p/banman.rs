@@ -2,7 +2,7 @@
 // Distributed under the Apache License, see the accompanying
 // file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
 
-//! Ban and discouragement management, modeled after Bitcoin Core's BanMan.
+//! Ban and discouragement management, modeled after the reference implementation's BanMan.
 //!
 //! Banning is manual and persistent (banlist.json). Discouragement is
 //! automatic and ephemeral (rolling bloom filter). A discouraged peer is
@@ -50,7 +50,7 @@ impl BanMan {
         BanMan {
             banlist,
             discouraged: std::collections::HashSet::new(),
-            // Bitcoin Core uses a 50,000-entry rolling bloom filter with
+            // Reference implementations use a 50,000-entry rolling bloom filter with
             // a false positive rate of 1e-6.
             max_discouraged: 50_000,
         }
@@ -120,7 +120,7 @@ impl BanMan {
         self.discouraged.insert(ip);
     }
 
-    /// Persist the ban list to disk. Bitcoin Core dumps the ban list
+    /// Persist the ban list to disk. Reference implementations dump the ban list
     /// every 15 minutes and on shutdown.
     pub fn dump_banlist(&self) -> std::io::Result<()> {
         datadir::ensure_dirs()?;
@@ -167,7 +167,11 @@ fn subnet_matches(subnet: &str, ip: &IpAddr) -> bool {
         Ok(ip) => ip,
         Err(_) => return false,
     };
-    let prefix_len: u32 = parts[1].parse().unwrap_or(0);
+    // An unparsable prefix must not silently become /0 (= ban everyone).
+    let prefix_len: u32 = match parts[1].parse() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
 
     match (net_ip, ip) {
         (IpAddr::V4(net), IpAddr::V4(addr)) => {
@@ -176,7 +180,7 @@ fn subnet_matches(subnet: &str, ip: &IpAddr) -> bool {
             if prefix_len >= 32 {
                 net_bits == addr_bits
             } else {
-                let mask = !0u32 << (32 - prefix_len);
+                let mask = if prefix_len == 0 { 0 } else { !0u32 << (32 - prefix_len) };
                 (net_bits & mask) == (addr_bits & mask)
             }
         }
@@ -186,7 +190,7 @@ fn subnet_matches(subnet: &str, ip: &IpAddr) -> bool {
             if prefix_len >= 128 {
                 net_bits == addr_bits
             } else {
-                let mask = !0u128 << (128 - prefix_len);
+                let mask = if prefix_len == 0 { 0 } else { !0u128 << (128 - prefix_len) };
                 (net_bits & mask) == (addr_bits & mask)
             }
         }

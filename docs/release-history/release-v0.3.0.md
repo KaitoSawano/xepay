@@ -23,7 +23,7 @@ This release is a major milestone for XEPAY. We have fully migrated from ECDSA (
 - **Code Cleanup:** The `secp256k1` and `hdwallet` modules have been completely removed to simplify the codebase.
 
 ### 🗑️ Removed Features
-- **HD Wallet:** Removed because there is no established post-quantum key derivation standard (equivalent to BIP-32 for ML-DSA) yet. The legacy wallet (`wallet.dat`) remains fully functional.
+- **HD Wallet:** Removed because there is no established post-quantum key derivation standard (equivalent to hierarchical key derivation for ML-DSA) yet. The legacy wallet (`wallet.dat`) remains fully functional.
 - **ECDSA secp256k1:** All dependencies on classical elliptic curve cryptography have been removed.
 
 ### ⚠️ Upgrade Notes (Breaking Changes)

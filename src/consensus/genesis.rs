@@ -46,7 +46,7 @@ pub const GENESIS_TIMESTAMP: u128 = 1794733780684;
 // GENESIS_OUTPUT_SCRIPT or the signature algorithm. Run `xepay-genesis`
 // and paste the output here.
 pub const EXPECTED_GENESIS_HASH: &str =
-    "00000fe6609fb67947daa18ae0347f775c4b0ca61e571027588806e648c2d587";
+    "000003a11070c420c5ad794b67a50b34c3ef77da848dfb96d4a612d7ce7d2e55";
 
 // The expected mainnet genesis merkle root.
 pub const EXPECTED_GENESIS_MERKLE_ROOT: &str =
@@ -56,7 +56,7 @@ pub const EXPECTED_GENESIS_MERKLE_ROOT: &str =
 pub const EXPECTED_GENESIS_TIMESTAMP: u128 = 1794733780684;
 
 // The expected mainnet genesis nonce.
-pub const EXPECTED_GENESIS_NONCE: u64 = 90491;
+pub const EXPECTED_GENESIS_NONCE: u64 = 5097999;
 
 // ----------------------------------------------------------------------
 // Testnet genesis
@@ -67,17 +67,17 @@ pub const TESTNET_GENESIS_TIMESTAMP: u128 = 1794733932120;
 
 // The expected testnet genesis hash.
 pub const TESTNET_EXPECTED_GENESIS_HASH: &str =
-    "00000635732b58e6b1dcd5415812c8d2eb2d4d75bddad90383439fb84f153598";
+    "0000074871868984b0a9770ab2b538d118ca7a3c217125c261c208854becbddf";
 
 // The expected testnet genesis merkle root.
 pub const TESTNET_EXPECTED_GENESIS_MERKLE_ROOT: &str =
-    "6f011db91548cd152d9c0165bbb9abfb464e5e5ef805806b38d9eb2dad43c2cb";
+    "3a252cda8cfd2150f643d97c452a6b1a17ff99204f196bb07bd33191fbf48c59";
 
 // The expected testnet genesis timestamp.
 pub const TESTNET_EXPECTED_GENESIS_TIMESTAMP: u128 = 1794733932120;
 
 // The expected testnet genesis nonce.
-pub const TESTNET_EXPECTED_GENESIS_NONCE: u64 = 840426;
+pub const TESTNET_EXPECTED_GENESIS_NONCE: u64 = 695305;
 
 // ----------------------------------------------------------------------
 // Regtest genesis
@@ -88,11 +88,11 @@ pub const REGTEST_GENESIS_TIMESTAMP: u128 = 1794734004433;
 
 // The expected regtest genesis hash.
 pub const REGTEST_EXPECTED_GENESIS_HASH: &str =
-    "5559761049b93e0b118f02a829b9cdc0a7769addf55d7c0c5c145ec40d4f6f80";
+    "186d6ce07791240c1b84a92e47c4147d58424d3bd8c89c8624f77ab8620bac8c";
 
 // The expected regtest genesis merkle root.
 pub const REGTEST_EXPECTED_GENESIS_MERKLE_ROOT: &str =
-    "6f011db91548cd152d9c0165bbb9abfb464e5e5ef805806b38d9eb2dad43c2cb";
+    "3a252cda8cfd2150f643d97c452a6b1a17ff99204f196bb07bd33191fbf48c59";
 
 // The expected regtest genesis timestamp.
 pub const REGTEST_EXPECTED_GENESIS_TIMESTAMP: u128 = 1794734004433;

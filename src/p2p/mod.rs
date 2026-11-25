@@ -4,11 +4,11 @@
 
 //! Peer-to-peer networking for XEPAY.
 //!
-//! The networking layer uses raw TCP with Bitcoin-style framing,
+//! The networking layer uses raw TCP with length-prefixed framing,
 //! Version/Verack handshaking, headers-first synchronization, and
 //! Inv/GetData relay. It does not depend on libp2p.
 //!
-//! Anti-eclipse mechanisms follow Bitcoin Core:
+//! Anti-eclipse mechanisms follow established designs:
 //! - Anchors (`anchors.rs`): up to two block-relay-only connections are
 //!   persisted across restarts to resist eclipse attacks.
 //! - Ban manager (`banman.rs`): persistent manual bans and ephemeral

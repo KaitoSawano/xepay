@@ -2,80 +2,476 @@
 // Distributed under the Apache License, see the accompanying
 // file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
 
-//! State database using a Merkle Patricia Trie backed by LevelDB.
+//! Flat key-value state database backed by LevelDB.
+//!
+//! Each account is stored under its address bytes. The value is the RLP
+//! encoding of the account. On top of the flat store an in-memory Merkle
+//! Patricia Trie (`trie.rs`) yields the Merkle-trie state root.
+//!
+//! Crash safety: a block is applied to an in-memory overlay
+//! (`begin_block`), the post-state root is computed and verified, and
+//! only then everything (accounts, undo data, tip marker) is written in
+//! ONE synced LevelDB WriteBatch (`commit_block`). A crash therefore
+//! leaves either the old state or the new one, never a mix.
+//! Keys starting with 0x00 are metadata, never accounts.
 
-use alloy_primitives::B256;
-use eth_trie::{EthTrie, Trie, DB};
-use keccak_hash::keccak;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+
+use rusty_leveldb::{LdbIterator, Options, WriteBatch, DB as LevelDB};
 
 use super::account::Account;
-use super::adapter::LevelDbAdapter;
+use super::trie::{Hash32, StateTrie};
+use super::undo::UndoData;
+use xepay_crypto::sha3_256;
 use crate::consensus::rules;
 
+/// Move every immature reward whose maturity height has been reached into
+/// the spendable balance, and keep the rest in the map. This is the only
+/// place where maturity is resolved, so the live path and any other
+/// caller cannot disagree about when a reward becomes spendable.
+fn settle_maturity(acc: &mut Account, current_height: u64, maturity: u64) -> Result<(), String> {
+    let mut still_immature = BTreeMap::new();
+    for (height, amount) in std::mem::take(&mut acc.immature_rewards) {
+        if current_height >= height.saturating_add(maturity) {
+            acc.balance = acc
+                .balance
+                .checked_add(amount)
+                .ok_or_else(|| "balance overflow while maturing reward".to_string())?;
+        } else {
+            still_immature.insert(height, amount);
+        }
+    }
+    acc.immature_rewards = still_immature;
+    Ok(())
+}
+
+/// Apply a single transaction to an in-memory account.
+///
+/// The caller loads the account, calls this function, and stores the
+/// result back into the database. The function performs no I/O and reads
+/// no global state, so it is the single source of truth for the state
+/// transition.
+fn apply_tx_to_account(
+    from_acc: &mut Account,
+    to_acc: Option<&mut Account>,
+    tx_from: &str,
+    tx_to: &str,
+    amount: u64,
+    fee: u64,
+    nonce: u64,
+    current_height: u64,
+) -> Result<(), String> {
+    let maturity = rules::COINBASE_MATURITY;
+
+    settle_maturity(from_acc, current_height, maturity)?;
+
+    if from_acc.nonce != nonce {
+        return Err(format!(
+            "invalid nonce: got {}, expected {}",
+            nonce, from_acc.nonce
+        ));
+    }
+
+    let total = amount
+        .checked_add(fee)
+        .ok_or_else(|| "amount + fee overflows u64".to_string())?;
+
+    if from_acc.balance < total {
+        return Err(format!(
+            "insufficient mature balance: required {}, available {}",
+            total, from_acc.balance
+        ));
+    }
+
+    from_acc.balance = from_acc
+        .balance
+        .checked_sub(total)
+        .ok_or_else(|| "underflow during deduction".to_string())?;
+
+    from_acc.nonce = from_acc
+        .nonce
+        .checked_add(1)
+        .ok_or_else(|| "sender nonce overflow".to_string())?;
+
+    if tx_from != tx_to {
+        let to = to_acc.ok_or_else(|| "recipient account is required".to_string())?;
+        to.balance = to
+            .balance
+            .checked_add(amount)
+            .ok_or_else(|| "recipient balance overflow".to_string())?;
+    } else {
+        from_acc.balance = from_acc
+            .balance
+            .checked_add(amount)
+            .ok_or_else(|| "self-send refund overflow".to_string())?;
+    }
+
+    Ok(())
+}
+
+/// Record a block reward as an immature reward keyed by the block height.
+/// It is moved into the spendable balance lazily by `settle_maturity`
+/// when the account is next touched. Because the immature rewards are
+/// stored in a `BTreeMap`, the encoding is deterministic.
+fn credit_reward_to_account(acc: &mut Account, reward: u64, block_height: u64) -> Result<(), String> {
+    let entry = acc.immature_rewards.entry(block_height).or_insert(0u64);
+    *entry = entry
+        .checked_add(reward)
+        .ok_or_else(|| "immature reward overflow".to_string())?;
+    Ok(())
+}
+
+const META_TIP: &[u8] = b"\x00tip";
+const META_UNDO_PREFIX: &[u8] = b"\x00undo";
+/// Prefix of the public-key registry entries (address -> public key).
+const META_PK_PREFIX: &[u8] = b"\x00pk";
+
+/// Database key of the registry entry of `address`.
+fn pk_key(address: &str) -> Vec<u8> {
+    let mut k = META_PK_PREFIX.to_vec();
+    k.extend_from_slice(address.as_bytes());
+    k
+}
+
+/// Trie key of a registry entry (separate namespace from accounts).
+fn pk_leaf_key(address: &str) -> Hash32 {
+    sha3_256(format!("pk|{}", address).as_bytes())
+}
+
+fn undo_key(height: u64) -> Vec<u8> {
+    let mut k = META_UNDO_PREFIX.to_vec();
+    k.extend_from_slice(&height.to_be_bytes());
+    k
+}
+
+fn is_meta_key(k: &[u8]) -> bool {
+    k.first() == Some(&0u8)
+}
+
+fn leaf_key(address: &str) -> Hash32 {
+    sha3_256(address.as_bytes())
+}
+
+fn leaf_value(account: &Account) -> Hash32 {
+    sha3_256(&rlp::encode(account))
+}
+
+/// Last block whose state was committed atomically.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StateTip {
+    pub height: u64,
+    pub hash: String,
+    pub state_root: String,
+}
+
 pub struct StateDB {
-    trie: EthTrie<LevelDbAdapter>,
-    adapter: Arc<LevelDbAdapter>,
-    /// The root hash of the trie after the most recent insertion or
-    /// rollback. The trie implementation does not reliably report the
-    /// current root through `root_hash()` after an insertion, so the
-    /// root is cached here and updated on every mutation.
-    cached_root: B256,
+    db: Mutex<LevelDB>,
+    trie: Mutex<StateTrie>,
+    /// Pending writes of the block being applied. `None` = no open block.
+    overlay: Option<BTreeMap<String, Account>>,
+    /// Public keys registered by the block being applied.
+    pk_overlay: BTreeMap<String, Vec<u8>>,
 }
 
 impl StateDB {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let adapter = Arc::new(LevelDbAdapter::open(path)?);
+        let mut opt = Options::default();
+        opt.create_if_missing = true;
+        let mut db = LevelDB::open(path, opt).map_err(|e| format!("{:?}", e))?;
 
-        let root_path = crate::datadir::chainstate_dir().join("root_hash.txt");
-        if let Ok(hex_str) = std::fs::read_to_string(&root_path) {
-            let hex_str = hex_str.trim();
-            if let Ok(bytes) = hex::decode(hex_str) {
-                if bytes.len() == 32 {
-                    let root = B256::from_slice(&bytes);
-                    if let Ok(trie) = EthTrie::from(adapter.clone(), root) {
-                        return Ok(StateDB {
-                            trie,
-                            adapter,
-                            cached_root: root,
-                        });
-                    }
+        // Rebuild the in-memory trie from the flat store.
+        let mut trie = StateTrie::new();
+        {
+            let mut iter = db.new_iter().map_err(|e| format!("{:?}", e))?;
+            iter.seek_to_first();
+            while let Some((key, value)) = iter.next() {
+                if key.starts_with(META_PK_PREFIX) {
+                    // Registry entry: goes into the trie under its own key.
+                    let addr = String::from_utf8_lossy(&key[META_PK_PREFIX.len()..]).to_string();
+                    trie.set(pk_leaf_key(&addr), sha3_256(&value));
+                    continue;
                 }
+                if is_meta_key(&key) {
+                    continue;
+                }
+                let account: Account = rlp::decode(&value)
+                    .map_err(|e| format!("corrupt account record: {}", e))?;
+                let addr = String::from_utf8_lossy(&key).to_string();
+                trie.set(leaf_key(&addr), leaf_value(&account));
             }
         }
-
-        let trie = EthTrie::new(adapter.clone());
-        let cached_root = B256::from_slice(keccak_hash::keccak(&[]).as_bytes());
         Ok(StateDB {
-            trie,
-            adapter,
-            cached_root,
+            db: Mutex::new(db),
+            trie: Mutex::new(trie),
+            overlay: None,
+            pk_overlay: BTreeMap::new(),
         })
     }
 
-    fn address_key(address: &str) -> [u8; 32] {
-        keccak(address.as_bytes()).0
+    /// Committed state root (hex). Valid only when no block is open.
+    pub fn state_root(&self) -> String {
+        hex::encode(self.trie.lock().unwrap().root())
     }
 
-    fn recompute_root(&mut self) -> Result<(), String> {
-        let root = self.trie.root_hash().map_err(|e| e.to_string())?;
-        self.cached_root = B256::from_slice(root.as_slice());
+    /// Tip marker written by the last atomic commit, if any.
+    pub fn tip(&self) -> Option<StateTip> {
+        let mut db = self.db.lock().unwrap();
+        db.get(META_TIP)
+            .and_then(|v| bincode::deserialize::<StateTip>(&v).ok())
+    }
+
+    /// Write the tip marker directly (genesis / reindex / migration).
+    pub fn set_tip(&mut self, tip: &StateTip) -> Result<(), String> {
+        let mut db = self.db.lock().unwrap();
+        let bytes = bincode::serialize(tip).map_err(|e| e.to_string())?;
+        db.put(META_TIP, &bytes).map_err(|e| format!("{:?}", e))?;
+        db.flush().map_err(|e| format!("{:?}", e))
+    }
+
+    /// Net change of the total money (balance + immature rewards) over all
+    /// accounts the open batch touches. A valid block must change it by
+    /// exactly its subsidy: transfers and fees only move value around.
+    pub fn pending_supply_delta(&self) -> Result<i128, String> {
+        fn total(a: &Account) -> u128 {
+            a.immature_rewards
+                .values()
+                .fold(a.balance as u128, |s, v| s + *v as u128)
+        }
+        let ov = self
+            .overlay
+            .as_ref()
+            .ok_or_else(|| "no open block batch".to_string())?;
+        let mut db = self.db.lock().unwrap();
+        let mut delta: i128 = 0;
+        for (addr, acc) in ov.iter() {
+            let old = match db.get(&Self::address_key(addr)) {
+                Some(v) => total(
+                    &rlp::decode::<Account>(&v).map_err(|e| format!("RLP decode error: {}", e))?,
+                ),
+                None => 0,
+            };
+            delta = delta
+                .checked_add(total(acc) as i128 - old as i128)
+                .ok_or_else(|| "supply delta overflow".to_string())?;
+        }
+        Ok(delta)
+    }
+
+    /// Open a block batch. All writes go to memory until `commit_block`.
+    pub fn begin_block(&mut self) -> Result<(), String> {
+        if self.overlay.is_some() {
+            return Err("a block batch is already open".to_string());
+        }
+        self.overlay = Some(BTreeMap::new());
+        self.pk_overlay.clear();
         Ok(())
     }
 
+    /// Discard the open batch. Nothing was written to disk.
+    pub fn abort_block(&mut self) {
+        self.overlay = None;
+        self.pk_overlay.clear();
+    }
+
+    /// Public key registered for `address`, if any (open batch first).
+    pub fn get_pubkey(&self, address: &str) -> Option<Vec<u8>> {
+        if let Some(pk) = self.pk_overlay.get(address) {
+            return Some(pk.clone());
+        }
+        let mut db = self.db.lock().unwrap();
+        db.get(&pk_key(address))
+    }
+
+    /// Remember the public key of `address` (no-op if already registered).
+    /// Inside a block batch the entry is committed with the block.
+    pub fn register_pubkey(&mut self, address: &str, pk: &[u8]) -> Result<(), String> {
+        if pk.is_empty() || self.get_pubkey(address).is_some() {
+            return Ok(());
+        }
+        if self.overlay.is_some() {
+            self.pk_overlay.insert(address.to_string(), pk.to_vec());
+            return Ok(());
+        }
+        let mut db = self.db.lock().unwrap();
+        db.put(&pk_key(address), pk).map_err(|e| format!("{:?}", e))?;
+        drop(db);
+        self.trie.lock().unwrap().set(pk_leaf_key(address), sha3_256(pk));
+        Ok(())
+    }
+
+    pub fn has_open_block(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// State root as it would be after the open batch (hex).
+    pub fn pending_root(&mut self) -> Result<String, String> {
+        let overlay = self
+            .overlay
+            .as_ref()
+            .ok_or_else(|| "no open block batch".to_string())?;
+        let mut trie = self.trie.lock().unwrap();
+        let mut undo: Vec<(Hash32, Option<Hash32>)> = Vec::with_capacity(overlay.len());
+        for (addr, acc) in overlay.iter() {
+            let k = leaf_key(addr);
+            let old = trie.set(k, leaf_value(acc));
+            undo.push((k, old));
+        }
+        for (addr, pk) in self.pk_overlay.iter() {
+            let k = pk_leaf_key(addr);
+            let old = trie.set(k, sha3_256(pk));
+            undo.push((k, old));
+        }
+        let root = trie.root();
+        for (k, old) in undo.into_iter().rev() {
+            match old {
+                Some(v) => {
+                    trie.set(k, v);
+                }
+                None => {
+                    trie.remove(&k);
+                }
+            }
+        }
+        Ok(hex::encode(root))
+    }
+
+    /// Atomically persist the open batch together with its undo data and
+    /// the new tip marker (one synced WriteBatch).
+    pub fn commit_block(&mut self, height: u64, hash: &str, state_root: &str) -> Result<(), String> {
+        let overlay = self
+            .overlay
+            .take()
+            .ok_or_else(|| "no open block batch".to_string())?;
+
+        let mut db = self.db.lock().unwrap();
+        let mut undo = UndoData::new(height);
+        let mut batch = WriteBatch::new();
+        for (addr, acc) in overlay.iter() {
+            let key = Self::address_key(addr);
+            let old = match db.get(&key) {
+                Some(v) => Some(
+                    rlp::decode::<Account>(&v).map_err(|e| format!("RLP decode error: {}", e))?,
+                ),
+                None => None,
+            };
+            undo.record(addr, old);
+            batch.put(&key, &rlp::encode(acc));
+        }
+        for (addr, pk) in self.pk_overlay.iter() {
+            batch.put(&pk_key(addr), pk);
+            undo.registered.push(addr.clone());
+        }
+        let undo_bytes = bincode::serialize(&undo).map_err(|e| e.to_string())?;
+        batch.put(&undo_key(height), &undo_bytes);
+        if height > rules::UNDO_RETENTION {
+            batch.delete(&undo_key(height - rules::UNDO_RETENTION));
+        }
+        let tip = StateTip {
+            height,
+            hash: hash.to_string(),
+            state_root: state_root.to_string(),
+        };
+        batch.put(META_TIP, &bincode::serialize(&tip).map_err(|e| e.to_string())?);
+        db.write(batch, true).map_err(|e| format!("{:?}", e))?;
+        drop(db);
+
+        let mut trie = self.trie.lock().unwrap();
+        for (addr, acc) in overlay.iter() {
+            trie.set(leaf_key(addr), leaf_value(acc));
+        }
+        for (addr, pk) in self.pk_overlay.iter() {
+            trie.set(pk_leaf_key(addr), sha3_256(pk));
+        }
+        self.pk_overlay.clear();
+        Ok(())
+    }
+
+    /// Atomically undo the block at `height` using the undo data stored
+    /// with it. Returns Ok(false) when no undo data exists (the caller
+    /// must then rebuild the state from the block history).
+    pub fn rollback_block(
+        &mut self,
+        height: u64,
+        new_tip: &StateTip,
+    ) -> Result<bool, String> {
+        if self.overlay.is_some() {
+            return Err("cannot roll back while a block batch is open".to_string());
+        }
+        let mut db = self.db.lock().unwrap();
+        let undo: UndoData = match db.get(&undo_key(height)) {
+            Some(v) => bincode::deserialize(&v).map_err(|e| e.to_string())?,
+            None => return Ok(false),
+        };
+        let mut batch = WriteBatch::new();
+        for e in &undo.entries {
+            let key = Self::address_key(&e.address);
+            match &e.account {
+                Some(a) => batch.put(&key, &rlp::encode(a)),
+                None => batch.delete(&key),
+            }
+        }
+        for addr in &undo.registered {
+            batch.delete(&pk_key(addr));
+        }
+        batch.delete(&undo_key(height));
+        batch.put(META_TIP, &bincode::serialize(new_tip).map_err(|e| e.to_string())?);
+        db.write(batch, true).map_err(|e| format!("{:?}", e))?;
+        drop(db);
+
+        let mut trie = self.trie.lock().unwrap();
+        for e in &undo.entries {
+            let k = leaf_key(&e.address);
+            match &e.account {
+                Some(a) => {
+                    trie.set(k, leaf_value(a));
+                }
+                None => {
+                    trie.remove(&k);
+                }
+            }
+        }
+        for addr in &undo.registered {
+            trie.remove(&pk_leaf_key(addr));
+        }
+        Ok(true)
+    }
+
+    fn address_key(address: &str) -> Vec<u8> {
+        address.as_bytes().to_vec()
+    }
+
     pub fn update_account(&mut self, address: &str, account: &Account) -> Result<(), String> {
+        // Keys starting with 0x00 are reserved for metadata.
+        if address.as_bytes().first() == Some(&0u8) {
+            return Err("invalid address: reserved prefix".to_string());
+        }
+        if let Some(ov) = self.overlay.as_mut() {
+            ov.insert(address.to_string(), account.clone());
+            return Ok(());
+        }
         let key = Self::address_key(address);
         let value = rlp::encode(account).to_vec();
-        self.trie.insert(&key, &value).map_err(|e| e.to_string())?;
-        self.recompute_root()?;
+        let mut db = self.db.lock().unwrap();
+        db.put(&key, &value).map_err(|e| format!("{:?}", e))?;
+        drop(db);
+        self.trie
+            .lock()
+            .unwrap()
+            .set(leaf_key(address), leaf_value(account));
         Ok(())
     }
 
     pub fn get_account(&self, address: &str) -> Result<Option<Account>, String> {
+        if let Some(ov) = self.overlay.as_ref() {
+            if let Some(a) = ov.get(address) {
+                return Ok(Some(a.clone()));
+            }
+        }
         let key = Self::address_key(address);
-        match self.trie.get(&key).map_err(|e| e.to_string())? {
+        let mut db = self.db.lock().unwrap();
+        match db.get(&key) {
             Some(value) => {
                 let account: Account =
                     rlp::decode(&value).map_err(|e| format!("RLP decode error: {}", e))?;
@@ -85,187 +481,34 @@ impl StateDB {
         }
     }
 
-    pub fn root_hash(&mut self) -> Result<[u8; 32], String> {
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(self.cached_root.as_slice());
-        Ok(arr)
-    }
-
-    /// Verify that a trie root is present in the backing database before
-    /// switching to it. Without this check, `EthTrie::from` silently accepts
-    /// an arbitrary root because no node is loaded, and `root_hash` then
-    /// returns the same value even though the database has no data for it.
-    pub fn rollback_to(&mut self, root_hash: &[u8; 32]) -> Result<(), String> {
-        let root = B256::from_slice(root_hash);
-
-        let empty_root = B256::from_slice(keccak_hash::keccak(&[]).as_bytes());
-        if root != empty_root {
-            if self.adapter.get(root.as_slice()).map_err(|e| e.to_string())?.is_none() {
-                return Err(format!(
-                    "state root {} is not present in the database",
-                    hex::encode(root_hash)
-                ));
-            }
+    /// Drop every account from the live state and start from an empty
+    /// database. This is used by the reorg path to rebuild the state from
+    /// the block history after a rollback, because the block header no
+    /// longer commits to a state root and there is no shorter way to
+    /// undo a state transition.
+    pub fn reset(&mut self) -> Result<(), String> {
+        let mut db = self.db.lock().unwrap();
+        let keys = collect_keys(&mut db)?;
+        for key in keys {
+            db.delete(&key).map_err(|e| format!("{:?}", e))?;
         }
-
-        let new_trie = EthTrie::from(self.adapter.clone(), root)
-            .map_err(|e| format!("failed to create trie from root: {}", e))?;
-
-        self.trie = new_trie;
-        self.cached_root = root;
+        db.flush().map_err(|e| format!("{:?}", e))?;
+        drop(db);
+        self.overlay = None;
+        self.pk_overlay.clear();
+        self.trie.lock().unwrap().clear();
         Ok(())
     }
 
-    /// Create a temporary snapshot of the current state without modifying
-    /// the original. The snapshot shares the backing database with the
-    /// original, so it must not be used to apply transactions unless the
-    /// caller accepts that the writes reach the shared database. Callers
-    /// that need a read-only simulation must use `simulate_apply` instead.
-    pub fn rollback_snapshot(&mut self) -> Result<StateDB, String> {
-        let root_b256 = self.cached_root;
-
-        let new_trie = EthTrie::from(self.adapter.clone(), root_b256)
-            .map_err(|e| format!("failed to create snapshot trie: {}", e))?;
-
-        Ok(StateDB {
-            trie: new_trie,
-            adapter: self.adapter.clone(),
-            cached_root: root_b256,
-        })
-    }
-
-    /// Simulate applying a list of transactions and crediting the block
-    /// reward, then return the state root that would result. The
-    /// simulation builds an in-memory copy of the current trie from the
-    /// supplied address list, applies the transactions to that copy,
-    /// credits the reward to the miner, and reads the resulting root.
-    /// The persistent database is never written to, so the live state is
-    /// not affected.
-    pub fn simulate_apply(
-        &self,
-        addresses: &[String],
-        transactions: &[crate::transaction::Transaction],
-        miner: &str,
-        reward: u64,
-        block_height: u64,
-    ) -> Result<[u8; 32], String> {
-        let memory_db = Arc::new(MemoryDb::new());
-        let mut temp_trie = EthTrie::new(memory_db.clone());
-
-        for address in addresses {
-            if let Some(account) = self.get_account(address)? {
-                let key = Self::address_key(address);
-                let value = rlp::encode(&account).to_vec();
-                temp_trie
-                    .insert(&key, &value)
-                    .map_err(|e| format!("failed to seed simulation trie: {}", e))?;
-            }
+    /// Return the number of accounts currently stored in the database.
+    /// This is used by the node to decide whether the state database is
+    /// empty and needs to be rebuilt from the block history.
+    pub fn account_count(&self) -> usize {
+        let mut db = self.db.lock().unwrap();
+        match collect_keys(&mut db) {
+            Ok(keys) => keys.iter().filter(|k| !is_meta_key(k)).count(),
+            Err(_) => 0,
         }
-
-        for tx in transactions {
-            if crate::validation::is_special_tx(tx) {
-                continue;
-            }
-
-            let is_message = tx.is_message_tx();
-
-            if tx.from == tx.to {
-                if !is_message || tx.amount != rules::MIN_MESSAGE_AMOUNT {
-                    return Err(format!(
-                        "self-transfer rejected during simulation: {}",
-                        tx.txid
-                    ));
-                }
-            } else if is_message {
-                return Err(format!(
-                    "message transaction must be a self-send: {}",
-                    tx.txid
-                ));
-            }
-
-            if tx.amount == 0 {
-                return Err(format!(
-                    "zero amount rejected during simulation: {}",
-                    tx.txid
-                ));
-            }
-
-            let from_key = Self::address_key(&tx.from);
-            let to_key = Self::address_key(&tx.to);
-
-            let mut from_acc = read_account_from_trie(&mut temp_trie, &from_key)?
-                .unwrap_or_else(empty_account);
-            let mut to_acc = if tx.from != tx.to {
-                read_account_from_trie(&mut temp_trie, &to_key)?.unwrap_or_else(empty_account)
-            } else {
-                empty_account()
-            };
-
-            if from_acc.nonce != tx.nonce {
-                return Err(format!(
-                    "invalid nonce for {}: got {}, expected {}",
-                    tx.from, tx.nonce, from_acc.nonce
-                ));
-            }
-
-            let total = tx
-                .amount
-                .checked_add(tx.fee)
-                .ok_or_else(|| "amount + fee overflows u64".to_string())?;
-            if from_acc.balance < total {
-                return Err(format!(
-                    "insufficient balance for {}: required {}, available {}",
-                    tx.from, total, from_acc.balance
-                ));
-            }
-
-            from_acc.balance = from_acc
-                .balance
-                .checked_sub(total)
-                .ok_or_else(|| "underflow during simulation".to_string())?;
-
-            from_acc.nonce = from_acc
-                .nonce
-                .checked_add(1)
-                .ok_or_else(|| "sender nonce overflow".to_string())?;
-
-            if tx.from != tx.to {
-                to_acc.balance = to_acc
-                    .balance
-                    .checked_add(tx.amount)
-                    .ok_or_else(|| "recipient balance overflow".to_string())?;
-                let to_value = rlp::encode(&to_acc).to_vec();
-                temp_trie
-                    .insert(&to_key, &to_value)
-                    .map_err(|e| format!("failed to insert recipient into simulation: {}", e))?;
-            } else {
-                // Self-send: refund the amount back to sender (fee is burned).
-                from_acc.balance = from_acc
-                    .balance
-                    .checked_add(tx.amount)
-                    .ok_or_else(|| "self-send refund overflow".to_string())?;
-            }
-
-            let from_value = rlp::encode(&from_acc).to_vec();
-            temp_trie
-                .insert(&from_key, &from_value)
-                .map_err(|e| format!("failed to insert sender into simulation: {}", e))?;
-        }
-
-        credit_reward_on_trie(
-            &mut temp_trie,
-            miner,
-            reward,
-            block_height,
-            crate::consensus::rules::COINBASE_MATURITY,
-        )?;
-
-        let root = temp_trie
-            .root_hash()
-            .map_err(|e| format!("failed to compute simulation root: {}", e))?;
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(root.as_slice());
-        Ok(arr)
     }
 
     /// Return the total balance of an address.
@@ -278,8 +521,8 @@ impl StateDB {
             Ok(Some(acc)) => {
                 let immature: u64 = acc
                     .immature_rewards
-                    .iter()
-                    .map(|(_, a)| *a)
+                    .values()
+                    .copied()
                     .fold(0u64, |acc, x| acc.saturating_add(x));
                 acc.balance.saturating_add(immature)
             }
@@ -357,13 +600,7 @@ impl StateDB {
         address: &str,
         storage: BTreeMap<[u8; 32], [u8; 32]>,
     ) -> Result<(), String> {
-        let mut acc = self.get_account(address)?.unwrap_or(Account {
-            nonce: 0,
-            balance: 0,
-            immature_rewards: Vec::new(),
-            code: Vec::new(),
-            storage: BTreeMap::new(),
-        });
+        let mut acc = self.get_account(address)?.unwrap_or_else(empty_account);
         acc.storage = storage;
         self.update_account(address, &acc)
     }
@@ -387,78 +624,35 @@ impl StateDB {
             return Err("amount must be greater than zero".to_string());
         }
 
-        let mut from_acc = self.get_account(from)?.unwrap_or(Account {
-            nonce: 0,
-            balance: 0,
-            immature_rewards: Vec::new(),
-            code: Vec::new(),
-            storage: BTreeMap::new(),
-        });
+        let mut from_acc = self.get_account(from)?.unwrap_or_else(empty_account);
 
-        if from_acc.nonce != nonce {
-            return Err(format!(
-                "invalid nonce: got {}, expected {}",
-                nonce, from_acc.nonce
-            ));
-        }
-
-        let total = amount
-            .checked_add(fee)
-            .ok_or_else(|| "amount + fee overflows u64".to_string())?;
-
-        // Calculate mature balance from immature_rewards at current_height.
-        let maturity = crate::consensus::rules::COINBASE_MATURITY;
-        let mut mature_balance = from_acc.balance;
-        let mut still_immature = Vec::new();
-        for (height, reward_amount) in from_acc.immature_rewards.drain(..) {
-            if current_height >= height.saturating_add(maturity) {
-                mature_balance = mature_balance
-                    .checked_add(reward_amount)
-                    .ok_or_else(|| "balance overflow during maturity".to_string())?;
-            } else {
-                still_immature.push((height, reward_amount));
-            }
-        }
-        from_acc.immature_rewards = still_immature;
-
-        if mature_balance < total {
-            return Err(format!(
-                "insufficient mature balance: required {}, available {}",
-                total, mature_balance
-            ));
-        }
-
-        let remaining_mature = mature_balance
-            .checked_sub(total)
-            .ok_or_else(|| "underflow during deduction".to_string())?;
-
-        from_acc.balance = remaining_mature;
-        from_acc.nonce = from_acc
-            .nonce
-            .checked_add(1)
-            .ok_or_else(|| "sender nonce overflow".to_string())?;
-
-        if from != to {
-            let mut to_acc = self.get_account(to)?.unwrap_or(Account {
-                nonce: 0,
-                balance: 0,
-                immature_rewards: Vec::new(),
-                code: Vec::new(),
-                storage: BTreeMap::new(),
-            });
-            to_acc.balance = to_acc
-                .balance
-                .checked_add(amount)
-                .ok_or_else(|| "recipient balance overflow".to_string())?;
-            self.update_account(to, &to_acc)?;
+        if from == to {
+            apply_tx_to_account(
+                &mut from_acc,
+                None,
+                from,
+                to,
+                amount,
+                fee,
+                nonce,
+                current_height,
+            )?;
+            self.update_account(from, &from_acc)?;
         } else {
-            from_acc.balance = from_acc
-                .balance
-                .checked_add(amount)
-                .ok_or_else(|| "self-send refund overflow".to_string())?;
+            let mut to_acc = self.get_account(to)?.unwrap_or_else(empty_account);
+            apply_tx_to_account(
+                &mut from_acc,
+                Some(&mut to_acc),
+                from,
+                to,
+                amount,
+                fee,
+                nonce,
+                current_height,
+            )?;
+            self.update_account(to, &to_acc)?;
+            self.update_account(from, &from_acc)?;
         }
-
-        self.update_account(from, &from_acc)?;
 
         Ok(())
     }
@@ -466,35 +660,25 @@ impl StateDB {
     /// Credit a block reward to the miner account.
     ///
     /// The reward is added to `immature_rewards` and stays there until
-    /// it matures. Maturity is computed lazily by `mature_balance_at`,
-    /// which counts immature rewards whose maturity height has been
-    /// reached. This means `acc.balance` is NOT updated by this function;
-    /// it remains 0 for mining rewards.
+    /// it matures. Maturity is resolved lazily by `settle_maturity`,
+    /// which is called here before the new reward is pushed so that the
+    /// live path resolves maturity at the same point every time. This
+    /// keeps `acc.balance` and `acc.immature_rewards` consistent.
     pub fn credit_reward(
         &mut self,
         miner: &str,
         reward: u64,
         block_height: u64,
     ) -> Result<(), String> {
-        let mut acc = self.get_account(miner)?.unwrap_or(Account {
-            nonce: 0,
-            balance: 0,
-            immature_rewards: Vec::new(),
-            code: Vec::new(),
-            storage: BTreeMap::new(),
-        });
-
-        acc.immature_rewards.push((block_height, reward));
-
-        self.update_account(miner, &acc)?;
-        Ok(())
+        let mut acc = self.get_account(miner)?.unwrap_or_else(empty_account);
+        settle_maturity(&mut acc, block_height, rules::COINBASE_MATURITY)?;
+        credit_reward_to_account(&mut acc, reward, block_height)?;
+        self.update_account(miner, &acc)
     }
 
     pub fn flush(&mut self) -> Result<(), String> {
-        let path = crate::datadir::chainstate_dir().join("root_hash.txt");
-        let _ = std::fs::write(path, hex::encode(self.cached_root));
-
-        self.adapter.flush().map_err(|e| e.to_string())
+        let mut db = self.db.lock().unwrap();
+        db.flush().map_err(|e| format!("{:?}", e))
     }
 }
 
@@ -508,81 +692,25 @@ fn empty_account() -> Account {
     Account {
         nonce: 0,
         balance: 0,
-        immature_rewards: Vec::new(),
+        immature_rewards: BTreeMap::new(),
         code: Vec::new(),
         storage: BTreeMap::new(),
     }
 }
 
-fn read_account_from_trie<D: DB>(
-    trie: &mut EthTrie<D>,
-    key: &[u8; 32],
-) -> Result<Option<Account>, String> {
-    match trie.get(key).map_err(|e| format!("trie read failed: {}", e))? {
-        Some(value) => {
-            let account: Account =
-                rlp::decode(&value).map_err(|e| format!("RLP decode error: {}", e))?;
-            Ok(Some(account))
-        }
-        None => Ok(None),
+/// Collect every key currently stored in the database.
+///
+/// The iterator returned by `rusty-leveldb` does not seek to the first
+/// entry automatically. Without an explicit `seek_to_first`, the loop
+/// below would either return nothing or start from an arbitrary point,
+/// which is why the previous version of `reset` left stale accounts in
+/// the database. The explicit seek fixes that.
+fn collect_keys(db: &mut LevelDB) -> Result<Vec<Vec<u8>>, String> {
+    let mut iter = db.new_iter().map_err(|e| format!("{:?}", e))?;
+    iter.seek_to_first();
+    let mut keys = Vec::new();
+    while let Some((key, _)) = iter.next() {
+        keys.push(key);
     }
-}
-
-/// Apply a block reward to the miner account in the given trie.
-fn credit_reward_on_trie<D: DB>(
-    trie: &mut EthTrie<D>,
-    miner: &str,
-    reward: u64,
-    block_height: u64,
-    _maturity: u64,
-) -> Result<(), String> {
-    let key = keccak(miner.as_bytes()).0;
-    let mut acc = read_account_from_trie(trie, &key)?.unwrap_or_else(empty_account);
-
-    acc.immature_rewards.push((block_height, reward));
-
-    let value = rlp::encode(&acc).to_vec();
-    trie.insert(&key, &value)
-        .map_err(|e| format!("failed to credit reward in simulation: {}", e))?;
-    Ok(())
-}
-
-// A minimal in-memory DB implementation used by `simulate_apply` so that
-// the simulation never writes to the persistent LevelDB.
-#[derive(Clone, Default)]
-struct MemoryDb {
-    inner: Arc<Mutex<std::collections::HashMap<Vec<u8>, Vec<u8>>>>,
-}
-
-impl MemoryDb {
-    fn new() -> Self {
-        MemoryDb {
-            inner: Arc::new(Mutex::new(std::collections::HashMap::new())),
-        }
-    }
-}
-
-impl DB for MemoryDb {
-    type Error = std::io::Error;
-
-    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Self::Error> {
-        let guard = self.inner.lock().unwrap();
-        Ok(guard.get(key).cloned())
-    }
-
-    fn insert(&self, key: &[u8], value: Vec<u8>) -> Result<(), Self::Error> {
-        let mut guard = self.inner.lock().unwrap();
-        guard.insert(key.to_vec(), value);
-        Ok(())
-    }
-
-    fn remove(&self, key: &[u8]) -> Result<(), Self::Error> {
-        let mut guard = self.inner.lock().unwrap();
-        guard.remove(key);
-        Ok(())
-    }
-
-    fn flush(&self) -> Result<(), Self::Error> {
-        Ok(())
-    }
+    Ok(keys)
 }

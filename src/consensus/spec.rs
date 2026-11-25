@@ -124,7 +124,7 @@ pub fn set_current_network(network: Network) {
 pub const COIN_NAME: &str = "XEPAY";
 pub const SYMBOL: &str = "XEPC";
 
-/// Name of the smallest unit (like "satoshi" in Bitcoin).
+/// Name of the smallest unit (the smallest indivisible unit).
 pub const UNIT_NAME: &str = "Aldian";
 /// Symbol of the smallest unit.
 pub const UNIT_SYMBOL: &str = "ALD";

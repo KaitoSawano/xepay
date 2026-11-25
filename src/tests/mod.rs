@@ -16,4 +16,8 @@ mod pow_test;
 mod security_hardening_test;
 mod sendtoaddress_test;
 mod storage_test;
+mod state_determinism_test;
+mod state_root_test;
+mod fee_market_test;
+mod candidate_block_test;
 mod validation_test;

@@ -100,6 +100,17 @@ fn pad_block(input: &[u8], padded: &mut [u8; SHA3_256_RATE]) {
     padded[SHA3_256_RATE - 1] |= 0x80;
 }
 
+/// Overwrite sensitive intermediate state. Volatile writes keep the
+/// compiler from optimising the wipe away. The hasher may process secrets
+/// (keys, seeds), so nothing is left behind in memory after use.
+fn wipe<T: Copy + Default>(buf: &mut [T]) {
+    for item in buf.iter_mut() {
+        // SAFETY: `item` is a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(item, T::default()) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Compute SHA3-256 of the given data.
 pub fn sha3_256(data: &[u8]) -> [u8; SHA3_256_OUTPUT_SIZE] {
     let mut state = [0u64; 25];
@@ -120,6 +131,8 @@ pub fn sha3_256(data: &[u8]) -> [u8; SHA3_256_OUTPUT_SIZE] {
         let lane = state[i].to_le_bytes();
         out[i * 8..(i + 1) * 8].copy_from_slice(&lane);
     }
+    wipe(&mut state);
+    wipe(&mut padded);
     out
 }
 
@@ -191,11 +204,20 @@ impl Sha3_256 {
             let lane = self.state[i].to_le_bytes();
             out[i * 8..(i + 1) * 8].copy_from_slice(&lane);
         }
+        wipe(&mut padded);
         out
     }
 
     pub fn finalize_hex(self) -> String {
         hex::encode(self.finalize())
+    }
+}
+
+impl Drop for Sha3_256 {
+    fn drop(&mut self) {
+        wipe(&mut self.state);
+        wipe(&mut self.buffer);
+        self.buffer_len = 0;
     }
 }
 
@@ -253,5 +275,70 @@ mod tests {
         let streamed = h.finalize_hex();
         let oneshot = sha3_256_hex(data);
         assert_eq!(streamed, oneshot);
+    }
+
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    // NIST FIPS 202 example values.
+    #[test]
+    fn test_nist_448_bit_message() {
+        assert_eq!(
+            sha3_256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "41c0dba2a9d6240849100376a8235e2c82e1b9998a999e21db32dd97496d3376"
+        );
+    }
+
+    #[test]
+    fn test_nist_896_bit_message() {
+        let m = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        assert_eq!(
+            sha3_256_hex(m),
+            "916f6061fe879741ca6469b43971dfdb28b1a32dc36cb3254e812be27aad1d18"
+        );
+    }
+
+    #[test]
+    fn test_nist_million_a() {
+        let m = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha3_256_hex(&m),
+            "5c8875ae474a3634ba4fd55ec85bffd661f32aca75c6d699d0cdcb6c115891c1"
+        );
+    }
+
+    // Lengths around the 136-byte rate boundary (padding edge cases).
+    // Reference values come from an independent implementation.
+    #[test]
+    fn test_rate_boundaries() {
+        let cases: [(usize, &str); 6] = [
+            (135, "fded8fd9d6551c601eeb3b7c6bc5e5cfd8aad1d015b7e9aaa9c9b9475231d5e2"),
+            (136, "cf3ccff92480a29160c2d38317c430e14749bfee1788106957dfe73f8c4930e5"),
+            (137, "ce9d7dc90913ee5d92745019479a5352c6d6279bef18ed07dc0a83ee8084daca"),
+            (271, "0153fcdb6825d836b10835ccb3999dc1d8b68492f77e7e38afa31f8e244bd7af"),
+            (272, "b7ccd55b6c2c3fa144c9e0624059294975a348b02f321abe289701d3012f7794"),
+            (273, "4827800416bd25b01f53360454943ef688112eaee40422929a59af596a2c0be7"),
+        ];
+        for (n, expected) in cases {
+            assert_eq!(sha3_256_hex(&pattern(n)), expected, "length {}", n);
+        }
+    }
+
+    #[test]
+    fn test_streaming_uneven_chunks_match_oneshot() {
+        let sizes = [1usize, 3, 7, 135, 136, 137, 272, 5];
+        for total in [0usize, 1, 135, 136, 137, 271, 272, 273, 700, 4096] {
+            let data = pattern(total);
+            let mut h = Sha3_256::new();
+            let (mut i, mut k) = (0usize, 0usize);
+            while i < data.len() {
+                let c = sizes[k % sizes.len()].min(data.len() - i);
+                h.update(&data[i..i + c]);
+                i += c;
+                k += 1;
+            }
+            assert_eq!(h.finalize_hex(), sha3_256_hex(&data), "total {}", total);
+        }
     }
 }

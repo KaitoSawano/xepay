@@ -8,7 +8,7 @@ XEPAY is a Layer-1 payment network built in Rust. It uses an account-based model
    Defines the economic parameters (supply, halving, block time) and the genesis block for Mainnet, Testnet, and Regtest. It also handles the Proof-of-Work algorithm and the difficulty adjustment.
 
 2. **Storage Layer (`src/storage/` & `src/storage_legacy.rs`):**
-   Uses a Merkle Patricia Trie backed by LevelDB for state management. Blocks are serialized using Bincode for maximum I/O efficiency. Includes a manual reindex mechanism similar to Bitcoin Core.
+   Uses a Merkle Patricia Trie backed by LevelDB for state management. Blocks are serialized using Bincode for maximum I/O efficiency. Includes a manual reindex mechanism similar to established designs.
    - `storage/account.rs`: Defines the `Account` structure with a `BTreeMap` for deterministic state roots.
    - `storage/state.rs`: Manages the `StateDB`, including account updates, rewards, and rollbacks. Uses strict `checked_add` math to prevent integer overflows.
    - `storage_legacy.rs`: Handles block serialization (Bincode) and state rebuilding from history.
