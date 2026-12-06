@@ -32,10 +32,10 @@ use crate::transaction::Transaction; // Genesis transactions and the key encodin
 // ----------------------------------------------------------------------
 
 // The message embedded in the genesis coinbase transaction.
-pub const GENESIS_MESSAGE: &str = "XEPAY Genesis - 2026";
+pub const GENESIS_MESSAGE: &str = "ID Today 01/Des/2026 Aldianokto, Chaos in the Treasury, Order in the Code";
 // The secret embedded in the genesis secret transaction.
 pub const GENESIS_SECRET: &str =
-    "ID Today 01/Des/2026 Aldianokto, Chaos in the Treasury, Order in the Code";
+    "Freedom Beyond Banks";
 
 // ----------------------------------------------------------------------
 // Genesis output script (P2PK, same format as the reference implementation)
@@ -69,17 +69,17 @@ pub const GENESIS_TIMESTAMP: u128 = 1796119200000;
 // rejected by every other node. `xepay-genesis` prints the values for a
 // deliberate new network.
 pub const EXPECTED_GENESIS_HASH: &str =
-    "0000047cce747ea83986b62452dae0cf9b271355dedf8be14d3da385699744cf";
+    "000006e34dc33f864ed6dbfd86cdddda9dceef7e38455f1441b050418a969dfd";
 
 // The expected mainnet genesis merkle root.
 pub const EXPECTED_GENESIS_MERKLE_ROOT: &str =
-    "0f8972fa5c8174d2755ea82b45b14413bc4bd00b3b25c93c7df1f5c06a258f81";
+    "15e887f76313a3b63e5fde901187ebd29576feb46d014bf9002ca0d99ae0094e";
 
 // The expected mainnet genesis timestamp.
 pub const EXPECTED_GENESIS_TIMESTAMP: u128 = 1796119200000;
 
 // The expected mainnet genesis nonce.
-pub const EXPECTED_GENESIS_NONCE: u64 = 1913389;
+pub const EXPECTED_GENESIS_NONCE: u64 = 1048145;
 
 // ----------------------------------------------------------------------
 // Testnet genesis
@@ -90,17 +90,17 @@ pub const TESTNET_GENESIS_TIMESTAMP: u128 = 1796122800000;
 
 // The expected testnet genesis hash.
 pub const TESTNET_EXPECTED_GENESIS_HASH: &str =
-    "000003d134100ae665f13a44081e42b48700097ea2f5521c1e06264e129fd4e0";
+    "0000057891d534dd93cd1d2f533dcd6d91d4d05b88f390ea61f96b53c5447960";
 
 // The expected testnet genesis merkle root.
 pub const TESTNET_EXPECTED_GENESIS_MERKLE_ROOT: &str =
-    "0f8972fa5c8174d2755ea82b45b14413bc4bd00b3b25c93c7df1f5c06a258f81";
+    "15e887f76313a3b63e5fde901187ebd29576feb46d014bf9002ca0d99ae0094e";
 
 // The expected testnet genesis timestamp.
 pub const TESTNET_EXPECTED_GENESIS_TIMESTAMP: u128 = 1796122800000;
 
 // The expected testnet genesis nonce.
-pub const TESTNET_EXPECTED_GENESIS_NONCE: u64 = 585394;
+pub const TESTNET_EXPECTED_GENESIS_NONCE: u64 = 1058633;
 
 // ----------------------------------------------------------------------
 // Regtest genesis
@@ -111,17 +111,17 @@ pub const REGTEST_GENESIS_TIMESTAMP: u128 = 1796126400000;
 
 // The expected regtest genesis hash.
 pub const REGTEST_EXPECTED_GENESIS_HASH: &str =
-    "1829c0a9469722f6c4c10c822bc77bd02e9a31611829c0e93ffea5573d3f79ac";
+    "044c66a10eaf6b71a2d5dc68b263be9c10e537f6733fd8fbfe3aeec771a9d946";
 
 // The expected regtest genesis merkle root.
 pub const REGTEST_EXPECTED_GENESIS_MERKLE_ROOT: &str =
-    "0f8972fa5c8174d2755ea82b45b14413bc4bd00b3b25c93c7df1f5c06a258f81";
+    "15e887f76313a3b63e5fde901187ebd29576feb46d014bf9002ca0d99ae0094e";
 
 // The expected regtest genesis timestamp.
 pub const REGTEST_EXPECTED_GENESIS_TIMESTAMP: u128 = 1796126400000;
 
 // The expected regtest genesis nonce.
-pub const REGTEST_EXPECTED_GENESIS_NONCE: u64 = 3;
+pub const REGTEST_EXPECTED_GENESIS_NONCE: u64 = 2;
 
 // ----------------------------------------------------------------------
 // Genesis roots (the same on every network: they only depend on the genesis
@@ -130,11 +130,11 @@ pub const REGTEST_EXPECTED_GENESIS_NONCE: u64 = 3;
 
 // The expected genesis transaction root (Merkle root over the domain separated txids).
 pub const EXPECTED_GENESIS_TRANSACTION_ROOT: &str =
-    "89a4c1a59604d7855f1c97a6412242d674cf53d6dea20ed0eb6a9086e09815e2";
+    "38db050fdf217b44f0509b6170e4b8549800e18202d447044c62921bd130b372";
 
 // The expected genesis receipt root (Merkle root over the genesis receipts).
 pub const EXPECTED_GENESIS_RECEIPT_ROOT: &str =
-    "1a8d3622153e6a78dd1ecfb54d2d2038f419a6c8c7f201406fb3ac68b36800d8";
+    "a6f008da068cd8ce979386bb999f3309eb67318dfa068ac1af0fd7045c6b1813";
 
 // The expected genesis state root (commitment to the genesis state: the single
 // GENESIS account that holds the initial reward).

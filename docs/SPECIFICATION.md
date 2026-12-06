@@ -156,13 +156,13 @@ filled from a synced node with `xepay generatecheckpoints`.
 | Testnet | `-testnet` | 12255 | 12254 | `XTES` (58544553) | `~/.xepay-testnet` |
 | Regtest | `-regtest` | 18444 | 18443 | `XREG` (58524547) | `~/.xepay-regtest` |
 
-Genesis (message `XEPAY Genesis - 2026`; Ed25519 signatures, see `docs/HARD_FORK_ED25519.md`, and once more for the separation of genesis and rule parameters, see `docs/GENESIS_AND_RULES.md`):
+Genesis (message `ID Today 01/Des/2026 Aldianokto, Chaos in the Treasury, Order in the Code`; Ed25519 signatures, see `docs/HARD_FORK_ED25519.md`, and once more for the separation of genesis and rule parameters, see `docs/GENESIS_AND_RULES.md`):
 
 | Network | Timestamp (UTC) | Hash |
 |---|---|---|
-| Mainnet | 2026-12-01 10:00:00 | `0000047cce747ea83986b62452dae0cf9b271355dedf8be14d3da385699744cf` |
-| Testnet | 2026-12-01 11:00:00 | `000003d134100ae665f13a44081e42b48700097ea2f5521c1e06264e129fd4e0` |
-| Regtest | 2026-12-01 12:00:00 | `1829c0a9469722f6c4c10c822bc77bd02e9a31611829c0e93ffea5573d3f79ac` |
+| Mainnet | 2026-12-01 10:00:00 | `000006e34dc33f864ed6dbfd86cdddda9dceef7e38455f1441b050418a969dfd` |
+| Testnet | 2026-12-01 11:00:00 | `0000057891d534dd93cd1d2f533dcd6d91d4d05b88f390ea61f96b53c5447960` |
+| Regtest | 2026-12-01 12:00:00 | `044c66a10eaf6b71a2d5dc68b263be9c10e537f6733fd8fbfe3aeec771a9d946` |
 
 The genesis block is immutable and depends on genesis parameters only (see
 `GENESIS_AND_RULES.md`). The node mines it at start and refuses to run if it does not

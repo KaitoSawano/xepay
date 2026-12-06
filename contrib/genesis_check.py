@@ -18,8 +18,8 @@ SPEC_NEW["max_supply"] = SPEC_NEW["max_supply_xepc"] * SPEC_NEW["ald"]
 SPEC_NEW["init_reward"] = 15 * SPEC_NEW["ald"]
 SPEC = SPEC_OLD  # the self test of the old layout runs on the old parameters; the current code switches below
 
-MESSAGE = "XEPAY Genesis - 2026"
-SECRET = "ID Today 01/Des/2026 Aldianokto, Chaos in the Treasury, Order in the Code"
+MESSAGE = "ID Today 01/Des/2026 Aldianokto, Chaos in the Treasury, Order in the Code"
+SECRET = "Freedom Beyond Banks"
 TAG_OLD = "xepay-genesis-v1"
 NETS = {
   "main":    dict(ts=1796119200000, nbits=0x1e0ffff0, mined_at="2026-12-01 10:00:00"),
