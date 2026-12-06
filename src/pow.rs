@@ -126,6 +126,11 @@ pub fn mine_interruptible(block: &mut Block, nbits: u32, interrupt: Option<&Atom
         return true;
     }
 
+    // From the activation height the work is Xephash, not the header hash.
+    if crate::consensus::rules::xephash_active(block.index) {
+        return mine_xephash(block, nbits, interrupt, true);
+    }
+
     let target = nbits_to_target(nbits);
     loop {
         if let Some(flag) = interrupt {
@@ -141,6 +146,156 @@ pub fn mine_interruptible(block: &mut Block, nbits: u32, interrupt: Option<&Atom
             return false;
         }
         block.nonce = block.nonce.wrapping_add(1);
+    }
+}
+
+/// Process-wide Xephash engine (cache of the current epoch, optional dataset).
+static XEPHASH_ENGINE: std::sync::OnceLock<Result<xepay_crypto::xephash::Engine, String>> =
+    std::sync::OnceLock::new();
+
+/// Xephash size parameters of the running network.
+fn xephash_params() -> xepay_crypto::xephash::Params {
+    use crate::consensus::spec::{self, Network};
+    use xepay_crypto::xephash::Params;
+    match spec::current_network() {
+        Network::Main => Params::MAIN,
+        Network::Test => Params::TEST,
+        Network::Regtest => Params::REGTEST,
+    }
+}
+
+/// The shared engine, created on first use.
+pub fn xephash_engine() -> Result<&'static xepay_crypto::xephash::Engine, String> {
+    XEPHASH_ENGINE
+        .get_or_init(|| {
+            xepay_crypto::xephash::Engine::new(xephash_params()).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+/// True when `block` satisfies its proof of work: Xephash from the
+/// activation height, the plain header hash before it.
+pub fn block_meets_pow(block: &Block) -> bool {
+    if !crate::consensus::rules::xephash_active(block.index) {
+        return hash_meets_nbits(&block.hash, block.nbits); // legacy rule
+    }
+    let target = nbits_to_target(block.nbits); // 256-bit target
+    if target.iter().all(|&b| b == 0) {
+        return false; // a zero target is never valid
+    }
+    let engine = match xephash_engine() {
+        Ok(e) => e,
+        Err(_) => return false, // cannot verify => not valid
+    };
+    // Light verification: only the epoch cache is needed (about 1 ms).
+    match engine.verify(block.index, &block.seal_hash(), block.nonce) {
+        Ok(out) => xepay_crypto::xephash::meets_target(&out.result, &target),
+        Err(_) => false,
+    }
+}
+
+/// Mine with Xephash using every CPU core.
+///
+/// `use_full` builds the full dataset (fast, needs RAM); if that fails, or
+/// `use_full` is false, the slower light mode is used. The nonce space is
+/// split between threads (thread `t` tries `start + t`, `start + t + T`, ...),
+/// the first solution wins, `interrupt` stops everything.
+pub fn mine_xephash(
+    block: &mut Block,
+    nbits: u32,
+    interrupt: Option<&AtomicBool>,
+    use_full: bool,
+) -> bool {
+    let target = nbits_to_target(nbits); // 256-bit target
+    if target.iter().all(|&b| b == 0) {
+        return false; // impossible difficulty
+    }
+    let engine = match xephash_engine() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[pow] xephash unavailable: {}", e);
+            return false;
+        }
+    };
+    let seal = block.seal_hash(); // fixed for all nonces
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 64);
+    let dataset = if use_full {
+        match engine.full_dataset(block.index, threads) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("[pow] full dataset unavailable ({}); using light mode", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let found = AtomicBool::new(false); // set when a thread finds a solution (or fails)
+    let winner: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+    let start = block.nonce; // first nonce to try
+    let index = block.index;
+    let step = threads as u64; // nonce stride
+    let dataset_ref = dataset.as_deref(); // Option<&Dataset>, shared by all threads
+
+    std::thread::scope(|scope| {
+        for t in 0..step {
+            let found = &found;
+            let winner = &winner;
+            let seal = &seal;
+            let target = &target;
+            scope.spawn(move || {
+                let mut nonce = start.wrapping_add(t); // this thread's first nonce
+                loop {
+                    if found.load(Ordering::Relaxed) {
+                        return; // someone else won
+                    }
+                    if let Some(flag) = interrupt {
+                        if flag.load(Ordering::SeqCst) {
+                            return; // stop requested
+                        }
+                    }
+                    let out = match dataset_ref {
+                        Some(d) => xepay_crypto::xephash::hashimoto_full(d, seal, nonce),
+                        None => engine.verify(index, seal, nonce),
+                    };
+                    match out {
+                        Ok(o) => {
+                            if xepay_crypto::xephash::meets_target(&o.result, target) {
+                                let mut w = winner.lock().unwrap_or_else(|e| e.into_inner());
+                                if w.is_none() {
+                                    *w = Some(nonce); // first winner is kept
+                                }
+                                found.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                        Err(_) => {
+                            found.store(true, Ordering::SeqCst); // fatal: stop all threads
+                            return;
+                        }
+                    }
+                    nonce = match nonce.checked_add(step) {
+                        Some(n) => n,
+                        None => return, // this thread's nonce space is exhausted
+                    };
+                }
+            });
+        }
+    });
+
+    let result = *winner.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Some(n) => {
+            block.nonce = n; // winning nonce
+            block.hash = block.calculate_hash(); // block id with that nonce
+            true
+        }
+        None => false,
     }
 }
 

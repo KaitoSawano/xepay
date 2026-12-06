@@ -138,10 +138,7 @@ fn block_with_wrong_subsidy_is_rejected() {
         b.hash = b.calculate_hash();
 
         let err = validation::validate_block(&mut chain, &prev, &b);
-        assert!(
-            err.is_err(),
-            "block with wrong subsidy should be rejected"
-        );
+        assert!(err.is_err(), "block with wrong subsidy should be rejected");
         assert_eq!(
             err.unwrap_err().code,
             "E031",

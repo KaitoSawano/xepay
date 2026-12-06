@@ -1,37 +1,39 @@
 # XEPAY Architecture
 
-XEPAY is a Layer-1 payment network built in Rust. It uses an account-based model with a custom consensus mechanism powered by SHA3-256. This document explains the internal architecture of the node.
+XEPAY is a Layer-1 payment network written in Rust: an account-based ledger,
+SHA3-256 hashing, Ed25519 signatures with auto key-rotation and Xephash proof of work.
 
-## Core Components
+## Components
 
-1. **Consensus Layer (`src/consensus/`):**
-   Defines the economic parameters (supply, halving, block time) and the genesis block for Mainnet, Testnet, and Regtest. It also handles the Proof-of-Work algorithm and the difficulty adjustment.
+1. **Consensus (`src/consensus/`, `src/validation.rs`, `src/blockchain.rs`)**
+   Parameters (`spec.rs`), rules and activation heights (`rules.rs`), genesis, proof of work
+   and every validation rule (`validation.rs`, error codes `E0xx`). `blockchain.rs` holds the
+   chain, the mempool, the fee market, difficulty, block connection and the checkpoints.
 
-2. **Storage Layer (`src/storage/` & `src/storage_legacy.rs`):**
-   Uses a Merkle Patricia Trie backed by LevelDB for state management. Blocks are serialized using Bincode for maximum I/O efficiency. Includes a manual reindex mechanism similar to established designs.
-   - `storage/account.rs`: Defines the `Account` structure with a `BTreeMap` for deterministic state roots.
-   - `storage/state.rs`: Manages the `StateDB`, including account updates, rewards, and rollbacks. Uses strict `checked_add` math to prevent integer overflows.
-   - `storage_legacy.rs`: Handles block serialization (Bincode) and state rebuilding from history.
+2. **Cryptography (`crypto/`, `src/ed25519/`)**
+   - `crypto/src/sha3.rs`: SHA3-256 (streaming and one-shot).
+   - `crypto/src/xephash.rs`: the Xephash proof of work (cache, dataset, light and full mode).
+   - `crypto/src/encryption.rs`: AES-256-GCM and PBKDF2 for the wallet.
+   - `src/ed25519/`: Ed25519 keys, key chain, signing, strict verification and address / auth-hash derivation (Base58Check and Bech32).
 
-3. **Cryptography (`src/secp256k1/` & `crypto/`):**
-   Uses secp256k1 for ECDSA signatures and SHA3-256 for hashing. Addresses support both Legacy (Base58Check) and Native SegWit (Bech32) formats.
-   - `crypto/encryption.rs`: AES-256-GCM and PBKDF2 for wallet encryption.
-   - `secp256k1/address.rs`: Derivation of Legacy and Bech32 addresses.
+3. **Storage (`src/storage.rs`, `src/storage/`)**
+   - `state.rs`: the account state in LevelDB with an in-memory block batch, one atomic synced commit per block, undo data for reorgs, the public key registry and the state root.
+   - `trie.rs`: the Merkle Patricia Trie with cached subtree hashes.
+   - `block_store.rs`, `block_index.rs`: block files (Bincode, 128 MiB each) and the block index.
+   - `storage.rs`: loading the chain, crash recovery (`recover_state`), reindex, checkpoint verification.
 
-4. **P2P Network (`src/p2p/`):**
-   A custom TCP-based peer-to-peer network. It includes anti-eclipse measures (anchors, banman, asmap) and a manual sync state for block propagation.
-   - `p2p/framing.rs`: Message framing with magic bytes and checksums.
-   - `p2p/handshake.rs`: Version/Verack handshake.
-   - `p2p/sync.rs`: Chain synchronization and reorg handling.
+4. **P2P (`src/p2p/`)**
+   TCP, custom framing, handshake, headers-first sync, side-chain pool and reorganization (`sync.rs`), peer management, anchors, ban manager.
 
-5. **RPC & CLI (`src/rpc.rs` & `src/xepay.rs`):**
-   Provides an HTTP JSON-RPC interface for nodes and a command-line interface for users.
+5. **RPC and CLI (`src/rpc.rs`, `src/xepay.rs`)**
+   JSON-RPC over HTTP with cookie authentication, and the `xepay` command line client.
 
-## Data Flow
+6. **Binaries**: `xepayd` (node), `xepay` (client), `xepay-miner`, `xepay-genesis`, `xephash`.
 
-1. A user creates a transaction via CLI or RPC.
-2. The transaction is signed using the private key (secp256k1).
-3. The signed transaction enters the Mempool.
-4. Miners pick transactions from the Mempool, create a block, and solve the Proof-of-Work.
-5. The new block is broadcasted via P2P to other nodes.
-6. Nodes validate the block and update their local state (Merkle Trie).
+## Data flow
+
+1. A wallet signs a transaction with Ed25519 key number `nonce` and announces the hash of key number `nonce + 1` (`next_auth_hash`); the public key is included in every transaction.
+2. The transaction enters the mempool after validation (signature, nonce, balance, fee rate).
+3. A miner asks for a template (`getblocktemplate`): the node picks transactions by fee rate, simulates the block on a throw-away state batch and returns the resulting `state_root`.
+4. The miner solves Xephash and submits the block (`submitblock`).
+5. The node validates the block, applies it atomically (state root and money conservation are checked before anything is written) and relays it to its peers.

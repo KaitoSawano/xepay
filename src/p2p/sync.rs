@@ -33,7 +33,6 @@ use std::time::{Duration, Instant};
 
 use crate::block::Block;
 use crate::blockchain::Blockchain;
-use crate::consensus::spec::DIFFICULTY_ADJUST_INTERVAL;
 use crate::storage::{self, BlockStatus};
 use crate::validation;
 
@@ -50,7 +49,18 @@ pub const BLOCK_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// The actual value is provided by the caller so that it can adapt to the
 /// observed peer behaviour, mirroring the adaptive stalling timeout used by
 /// reference node implementations.
-pub const BLOCK_STALLING_TIMEOUT: Duration = Duration::from_secs(2);
+/// FIX (sync stall): 2 seconds was far too short on a real network. A peer
+/// that is busy (mining, saving the chain, serving another large message)
+/// was declared "stalling" every time, so the node never finished syncing.
+/// The base value is now 20 seconds and it is only counted while the peer is
+/// completely silent (see `PeerSyncState::last_activity_at`).
+pub const BLOCK_STALLING_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// FIX (sync stall): how long hashes that a peer failed to deliver are kept
+/// out of new requests to that same peer. Before this fix the hashes were
+/// blacklisted for the whole lifetime of the connection, so a node that had
+/// only one peer could never download those blocks again.
+pub const GIVE_UP_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Number of headers requested in a single getheaders message.
 pub const MAX_HEADERS_RESULTS: u64 = 2000;
@@ -82,24 +92,37 @@ pub struct PeerSyncState {
     /// Block hashes that were requested from this peer but never delivered.
     /// The peer is not asked for these hashes again until it announces
     /// them through a fresh `inv` message.
-    pub requested_but_not_received: HashSet<String>,
+    /// FIX (sync stall): this is now a map of hash -> time it was given up,
+    /// so the hash can be requested again after `GIVE_UP_RETRY_COOLDOWN`.
+    pub requested_but_not_received: HashMap<String, Instant>,
     /// The height of the last block received from this peer.
     pub last_received_height: u64,
     /// When the last block was received from this peer.
     pub last_received_at: Instant,
+    /// FIX (sync stall): when ANY bytes were last read from this peer. A big
+    /// `headers` or `block` message takes a while to arrive; during that time
+    /// the peer is busy delivering data and must not be called stalling.
+    pub last_activity_at: Instant,
     /// Whether this peer is currently considered to be stalling.
     pub stalling: bool,
     /// When the current stalling period started, if any.
     pub stalling_since: Option<Instant>,
 }
 
+impl Default for PeerSyncState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PeerSyncState {
     pub fn new() -> Self {
         PeerSyncState {
             in_flight: HashSet::new(),
-            requested_but_not_received: HashSet::new(),
+            requested_but_not_received: HashMap::new(),
             last_received_height: 0,
             last_received_at: Instant::now(),
+            last_activity_at: Instant::now(),
             stalling: false,
             stalling_since: None,
         }
@@ -112,7 +135,23 @@ impl PeerSyncState {
 
     /// Mark a block as requested from this peer.
     pub fn request(&mut self, hash: &str) {
+        // FIX (sync stall): the stall timer must start when the request is
+        // made, not at the time of the last received block (which could be
+        // minutes ago, e.g. right after a long header download).
+        if self.in_flight.is_empty() {
+            self.last_received_at = Instant::now();
+            self.last_activity_at = Instant::now();
+            self.stalling = false;
+            self.stalling_since = None;
+        }
+        // A fresh request replaces any earlier give-up mark for this hash.
+        self.requested_but_not_received.remove(hash);
         self.in_flight.insert(hash.to_string());
+    }
+
+    /// FIX (sync stall): record that bytes were just read from this peer.
+    pub fn note_activity(&mut self) {
+        self.last_activity_at = Instant::now();
     }
 
     /// Mark a block as received from this peer.
@@ -131,7 +170,7 @@ impl PeerSyncState {
     /// blocks it announces later through `inv`.
     pub fn give_up_on_in_flight(&mut self) {
         for hash in self.in_flight.drain() {
-            self.requested_but_not_received.insert(hash);
+            self.requested_but_not_received.insert(hash, Instant::now());
         }
         self.stalling = false;
         self.stalling_since = None;
@@ -150,11 +189,21 @@ impl PeerSyncState {
             return false;
         }
 
+        // FIX (sync stall): a peer is only silent when no bytes at all were
+        // read from it for `timeout`; it is only slow when it delivered no
+        // block for the (much longer) BLOCK_DOWNLOAD_TIMEOUT. The slow check
+        // keeps a peer from holding our requests forever by sending pings.
+        let silent = now.duration_since(self.last_activity_at) > timeout;
+        let slow = now.duration_since(self.last_received_at) > BLOCK_DOWNLOAD_TIMEOUT;
+        if !(silent || slow) {
+            self.stalling = false;
+            self.stalling_since = None;
+            return false;
+        }
+
         if !self.stalling {
-            if now.duration_since(self.last_received_at) > timeout {
-                self.stalling = true;
-                self.stalling_since = Some(now);
-            }
+            self.stalling = true;
+            self.stalling_since = Some(now);
             return false;
         }
 
@@ -227,6 +276,12 @@ pub struct SyncState {
     pub side_chain_order: VecDeque<String>,
 }
 
+impl Default for SyncState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SyncState {
     pub fn new() -> Self {
         SyncState {
@@ -246,7 +301,7 @@ impl SyncState {
 
     /// Register a peer for sync tracking.
     pub fn register_peer(&mut self, peer_id: u64) {
-        self.peer_states.entry(peer_id).or_insert_with(PeerSyncState::new);
+        self.peer_states.entry(peer_id).or_default();
     }
 
     /// Remove a peer and release its in-flight requests back to the global pool.
@@ -292,6 +347,14 @@ impl SyncState {
         }
     }
 
+    /// FIX (sync stall): record that bytes were just read from a peer, so a
+    /// peer that is delivering a large message is not seen as stalling.
+    pub fn note_peer_activity(&mut self, peer_id: u64) {
+        if let Some(state) = self.peer_states.get_mut(&peer_id) {
+            state.note_activity();
+        }
+    }
+
     /// Return the total number of blocks currently in flight across all peers.
     pub fn total_in_flight(&self) -> usize {
         self.blocks_requested.len()
@@ -300,10 +363,17 @@ impl SyncState {
     /// Return the current download window: the range of heights that should
     /// be requested from peers.
     pub fn download_window(&self, chain: &Blockchain) -> (u64, u64) {
-        let start = chain.height() + 1;
+        self.download_window_from(chain.height().saturating_add(1))
+    }
+
+    /// The download window that starts at `start`. A branch that leaves our
+    /// chain BELOW our tip has to be downloaded from its first block, which is
+    /// lower than `height + 1` (see `Network::request_blocks_from_peers`).
+    pub fn download_window_from(&self, start: u64) -> (u64, u64) {
+        // `best_known_height` comes from a peer: it can be u64::MAX.
         let end = std::cmp::min(
-            start + BLOCK_DOWNLOAD_WINDOW,
-            self.best_known_height + 1,
+            start.saturating_add(BLOCK_DOWNLOAD_WINDOW),
+            self.best_known_height.saturating_add(1),
         );
         (start, end)
     }
@@ -325,8 +395,12 @@ impl SyncState {
             None => return false,
         };
 
-        if peer_state.requested_but_not_received.contains(hash) {
-            return false;
+        // FIX (sync stall): only skip a hash during the cooldown. After it,
+        // the same peer is asked again (it may simply have been busy).
+        if let Some(given_up_at) = peer_state.requested_but_not_received.get(hash) {
+            if given_up_at.elapsed() < GIVE_UP_RETRY_COOLDOWN {
+                return false;
+            }
         }
 
         if !peer_state.can_request() {
@@ -398,8 +472,7 @@ impl SyncState {
         }
         if !self.orphan_order.is_empty() {
             let added_at = &self.orphan_added_at;
-            self.orphan_order
-                .retain(|hash| added_at.contains_key(hash));
+            self.orphan_order.retain(|hash| added_at.contains_key(hash));
         }
     }
 
@@ -420,14 +493,10 @@ impl SyncState {
                 break;
             }
         }
-        self.orphan_pool.insert(
-            hash.to_string(),
-            OrphanBlock {
-                block,
-                from_peer,
-            },
-        );
-        self.orphan_added_at.insert(hash.to_string(), Instant::now());
+        self.orphan_pool
+            .insert(hash.to_string(), OrphanBlock { block, from_peer });
+        self.orphan_added_at
+            .insert(hash.to_string(), Instant::now());
         self.orphan_order.push_back(hash.to_string());
         true
     }
@@ -437,44 +506,57 @@ impl SyncState {
     /// further orphans. This is repeated by the caller until the pool
     /// stops yielding new blocks.
     ///
-    /// A block is considered known when it is on the active chain, in
-    /// the side chain pool, or in the orphan pool itself. Treating
-    /// orphan parents as known lets a whole chain of orphans be drained
-    /// in a single call once the missing ancestor arrives.
+    /// A block is considered known when it is on the active chain or in
+    /// the side chain pool. An orphan whose parent is another orphan
+    /// becomes connectable in a later pass of this call, as soon as that
+    /// parent has itself been released, so a whole chain of orphans is
+    /// drained in a single call once the missing ancestor arrives. The
+    /// result is always in parent-before-child order.
     pub fn take_connectable_orphans(&mut self, chain: &Blockchain) -> Vec<(String, OrphanBlock)> {
         self.prune_old_orphans();
 
-        let mut ready = Vec::new();
-        let mut still_pending = VecDeque::new();
-
-        // Collect the hashes of every block that is currently known:
-        // the active chain, the side chain pool, and the orphans that
-        // are about to be processed in this call. An orphan whose parent
-        // is another orphan is therefore connectable in the same pass.
+        // Collect the hashes of every block that is really known:
+        // the active chain and the side chain pool.
+        // BUG FIX (node hang): the orphan pool used to be counted as known
+        // too. A child whose parent was itself still an orphan was then
+        // returned as "ready", `drain_orphans` could not find the parent,
+        // put the child back, and the next pass returned it again, forever.
+        // The node spun at 100% CPU while it held the chain write lock.
         let mut known: std::collections::HashSet<String> =
             chain.chain.iter().map(|b| b.hash.clone()).collect();
         for hash in self.side_chain_pool.keys() {
             known.insert(hash.clone());
         }
-        for hash in self.orphan_pool.keys() {
-            known.insert(hash.clone());
-        }
 
-        while let Some(hash) = self.orphan_order.pop_front() {
-            let entry = match self.orphan_pool.remove(&hash) {
-                Some(e) => e,
-                None => continue,
-            };
-            if known.contains(&entry.block.previous_hash) {
-                self.orphan_added_at.remove(&hash);
-                ready.push((hash, entry));
-            } else {
-                still_pending.push_back(hash.clone());
-                self.orphan_pool.insert(hash, entry);
+        let mut ready = Vec::new();
+        loop {
+            let mut progressed = false;
+            let mut still_pending = VecDeque::new();
+
+            while let Some(hash) = self.orphan_order.pop_front() {
+                let entry = match self.orphan_pool.remove(&hash) {
+                    Some(e) => e,
+                    None => continue,
+                };
+                if known.contains(&entry.block.previous_hash) {
+                    // From now on this orphan is a known parent too, so its own
+                    // children are released in the next pass.
+                    known.insert(hash.clone());
+                    self.orphan_added_at.remove(&hash);
+                    ready.push((hash, entry));
+                    progressed = true;
+                } else {
+                    still_pending.push_back(hash.clone());
+                    self.orphan_pool.insert(hash, entry);
+                }
+            }
+
+            self.orphan_order = still_pending;
+            // Repeat while a pass released at least one orphan: its children may follow.
+            if !progressed || self.orphan_order.is_empty() {
+                break;
             }
         }
-
-        self.orphan_order = still_pending;
         ready
     }
 
@@ -509,6 +591,10 @@ impl SyncState {
         from_peer: Option<u64>,
         sync_state: &mut SyncState,
     ) -> Result<BlockOutcome, String> {
+        // A halted chain (see `Blockchain::fault`) takes no more blocks.
+        if let Some(f) = chain.fault() {
+            return Err(format!("node halted, chain state is inconsistent: {}", f));
+        }
         // Duplicate check.
         if chain.chain.iter().any(|b| b.hash == block.hash)
             || sync_state.side_chain_pool.contains_key(&block.hash)
@@ -539,6 +625,10 @@ impl SyncState {
             apply_block_with_undo(chain, &block)?;
             chain.chain.push(block.clone());
             chain.adjust_difficulty();
+            // SECURITY FIX: a block received from a peer never touched the
+            // mempool, so mined transactions and entries that became
+            // unaffordable stayed in it and kept being relayed.
+            chain.prune_mempool_after_block();
 
             // Persist the new active block and demote the previous tip
             // if it had been stored as a fork.
@@ -553,7 +643,11 @@ impl SyncState {
 
         // Path 2: the block does not extend the active tip. Find its
         // parent in the active chain or in the side chain pool.
-        let parent_active = chain.chain.iter().find(|b| b.hash == block.previous_hash).cloned();
+        let parent_active = chain
+            .chain
+            .iter()
+            .find(|b| b.hash == block.previous_hash)
+            .cloned();
         let parent_side = sync_state
             .side_chain_pool
             .get(&block.previous_hash)
@@ -575,7 +669,9 @@ impl SyncState {
         // not the side branch. They are re-run in `reorganize` and in
         // `drain_orphans` right before the block is applied, when the
         // state has already been rolled back to the ancestor.
-        if let Err(e) = validate_block_structural(chain, &parent, &block) {
+        if let Err(e) =
+            validate_block_structural(chain, &parent, &block, &sync_state.side_chain_pool)
+        {
             return Ok(BlockOutcome::Invalid {
                 code: e.code,
                 message: e.message,
@@ -599,6 +695,10 @@ impl SyncState {
             sync_state.add_side_chain_block(&hash, block.clone());
             match reorganize(chain, sync_state) {
                 Ok(_) => return Ok(BlockOutcome::Reorganized),
+                // The reorganization failed and could not be undone: this is
+                // not a bad block, it is a fatal node error. The caller stops
+                // the node (`halt_node`).
+                Err(e) if chain.fault().is_some() => return Err(e),
                 Err(e) => {
                     return Ok(BlockOutcome::Invalid {
                         code: "E900",
@@ -630,6 +730,9 @@ impl SyncState {
     /// on disk is what makes the rollback possible without replaying
     /// the whole chain from genesis.
     pub fn handle_reorg(chain: &mut Blockchain, new_block: Block) -> Result<(), String> {
+        if let Some(f) = chain.fault() {
+            return Err(format!("node halted, chain state is inconsistent: {}", f));
+        }
         let new_chain_work = new_block.chainwork;
         let our_chain_work = chain.total_chainwork();
         if new_chain_work <= our_chain_work {
@@ -642,6 +745,21 @@ impl SyncState {
         match chain.chain.iter().find(|b| b.hash == ancestor_hash) {
             Some(our_block) => {
                 ancestor_index = our_block.index;
+                // The state is rolled back to the ancestor, so the ancestor
+                // must carry a well-formed state root (disk corruption or a
+                // damaged chain would otherwise be accepted silently). The
+                // genesis block never commits to a state root by design.
+                if crate::consensus::rules::state_root_active(our_block.index) {
+                    let root = &our_block.state_root;
+                    let well_formed = root.len() == 64
+                        && root.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+                    if !well_formed {
+                        return Err(format!(
+                            "reorg rejected: ancestor block {} has a missing or invalid state root",
+                            our_block.index
+                        ));
+                    }
+                }
             }
             None => {
                 return Err(format!(
@@ -661,6 +779,34 @@ impl SyncState {
             return Err("reorg block does not extend the ancestor".into());
         }
 
+        // Checkpoints are final: never replace a checkpointed block.
+        if !crate::blockchain::checkpoint::reorg_allowed(ancestor_index, chain.height()) {
+            return Err(format!(
+                "reorg rejected: fork point {} is below the checkpoint at height {}",
+                ancestor_index,
+                crate::blockchain::checkpoint::locked_height(chain.height())
+            ));
+        }
+
+        // SECURITY FIX: the new block used to be trusted blindly here. Its
+        // proof of work, hash, merkle root, reward and chainwork were never
+        // checked, so a forged block with a huge claimed `chainwork` could
+        // roll the chain back and replace it. Run the full structural
+        // validation against the real ancestor before anything is changed.
+        let ancestor_block = match chain.chain.iter().find(|b| b.hash == ancestor_hash) {
+            Some(b) => b.clone(), // copy of the real parent block on our chain
+            None => return Err("reorg rejected: ancestor block not found".into()), // cannot happen, checked above
+        };
+        if let Err(e) =
+            validate_block_structural(chain, &ancestor_block, &new_block, &HashMap::new())
+        {
+            // Reject the forged / invalid block with its error code.
+            return Err(format!(
+                "reorg block {} rejected: [{}] {}",
+                new_block.index, e.code, e.message
+            ));
+        }
+
         let original_len = chain.chain.len();
         let rollback_blocks: Vec<Block> = if ancestor_index + 1 < original_len as u64 {
             chain.chain[(ancestor_index + 1) as usize..].to_vec()
@@ -668,36 +814,14 @@ impl SyncState {
             Vec::new()
         };
 
-        // Disconnect the old active blocks by applying their undo data
-        // in reverse order. The state is restored to the exact value it
-        // had after the ancestor block was applied.
-        if let Err(e) = rollback_to_height(chain, ancestor_index) {
-            return Err(format!("state rollback failed: {}", e));
-        }
-
-        // The state now reflects the ancestor. Run the per-transaction
-        // state checks against this state before applying the new block.
-        if let Err(e) =
-            validation::validate_block_transactions(chain, &new_block.transactions, new_block.index)
-        {
-            // Restore the original chain and state if validation failed.
-            chain.chain.truncate((ancestor_index + 1) as usize);
-            chain.chain.extend(rollback_blocks.iter().cloned());
-            let _ = rebuild_state_to_height(chain, original_len as u64 - 1);
-            return Err(format!("reorg block {} rejected: {}", new_block.index, e));
-        }
-
-        if let Err(e) = apply_block_with_undo(chain, &new_block) {
-            // Restore the original chain and state if applying the new
-            // block failed after the rollback.
-            chain.chain.truncate((ancestor_index + 1) as usize);
-            chain.chain.extend(rollback_blocks.iter().cloned());
-            let _ = rebuild_state_to_height(chain, original_len as u64 - 1);
-            return Err(format!("failed to apply new block after reorg: {}", e));
-        }
-
-        chain.chain.push(new_block);
-        chain.adjust_difficulty();
+        // Roll back, apply the new block and switch the block index, ALL OR
+        // NOTHING (see `switch_branch`). The same rule as `reorganize`.
+        switch_branch(chain, ancestor_index, std::slice::from_ref(&new_block)).map_err(
+            |e| match e {
+                SwitchError::Fatal(m) => format!("FATAL: {}", m),
+                other => other.message().to_string(),
+            },
+        )?;
 
         let mut addresses = vec!["GENESIS".to_string()];
         for block in &chain.chain {
@@ -717,22 +841,10 @@ impl SyncState {
         }
         chain.addresses = addresses;
 
-        let mut new_mempool = Vec::new();
-        let mut mempool_timestamps = std::collections::HashMap::new();
-        for block in &rollback_blocks {
-            for tx in &block.transactions {
-                if validation::is_special_tx(tx) {
-                    continue;
-                }
-                if validation::validate_transaction(chain, tx).is_ok() {
-                    new_mempool.push(tx.clone());
-                    let now = (crate::utils::now_millis() / 1000) as u64;
-                    mempool_timestamps.insert(tx.txid.clone(), now);
-                }
-            }
-        }
-        chain.mempool = new_mempool;
-        chain.mempool_timestamps = mempool_timestamps;
+        // The branch switch succeeded. Put the transactions of the abandoned
+        // blocks back and keep the ones that were pending (the mempool used to
+        // be REPLACED here, which dropped every pending transaction).
+        chain.requeue_after_reorg(&rollback_blocks);
 
         Ok(())
     }
@@ -749,50 +861,104 @@ fn validate_block_structural(
     chain: &Blockchain,
     parent: &Block,
     block: &Block,
+    side_pool: &HashMap<String, Block>,
 ) -> Result<(), validation::ValidationError> {
     validation::rule_block_version(block)?;
     validation::rule_block_index_sequential(parent, block)?;
     validation::rule_block_hash_consistent(block)?;
     validation::rule_block_previous_hash(parent, block)?;
+    validation::rule_block_state_root_format(block)?; // state root must be well formed (was skipped for side branches)
     validation::rule_block_merkle_root(block)?;
     validation::rule_block_subsidy(block)?;
     validation::rule_block_total_fees(block)?;
+    // Uncle checks that need only the block; the ancestry part runs when the
+    // block is connected (`Blockchain::connect_block`), because the parent of a
+    // side-branch block may not be on the active chain yet.
+    validation::rule_block_uncles_header(block)?;
     validation::rule_block_reward(block)?;
     validation::rule_block_coinbase_consistent(block)?;
     validation::rule_mined_for_valid(block, chain)?;
-    validation::rule_block_pow(block)?;
     validation::rule_block_tx_count(block)?;
+    // The timestamp (including the future limit) is checked before any
+    // difficulty arithmetic, and the proof of work is checked LAST: it is the
+    // only expensive step, so a block with a wrong `nbits` or an invalid
+    // timestamp is refused without hashing it.
     validation::rule_block_timestamp_monotonic(parent, block)?;
     validation::rule_block_checkpoint(block)?;
     validation::rule_block_chainwork(parent, block)?;
 
-    // The nbits of a side-branch block must match its parent, except at
-    // an adjustment boundary where the nbits changes after the parent is
-    // pushed. At a boundary, the child would need the nbits produced by
-    // applying the adjustment to the view ending at the parent, which
-    // is not available here. Reject the block instead of accepting an
-    // unverified nbits.
-    if parent.index != 0 && parent.index % DIFFICULTY_ADJUST_INTERVAL == 0 {
-        return Err(validation::ValidationError::new(
-            "E901",
-            format!(
-                "block {} extends an adjustment boundary at height {}; \
-                 side-branch nbits at a boundary is not supported",
-                block.index, parent.index
-            ),
-        ));
-    }
-    if block.nbits != parent.nbits {
+    // The nbits of a side-branch block must be the nbits its branch calls for:
+    // the parent's, or - right after a retarget boundary or the Xephash restart -
+    // the value computed from the BRANCH (its own timestamps), not from the
+    // active chain. A fork exactly at a boundary is therefore verified like any
+    // other fork and can be adopted when it is heavier.
+    let expected_nbits = if crate::consensus::rules::nbits_may_change_after(parent.index) {
+        match branch_nbits_after(chain, parent, side_pool) {
+            Some(n) => n,
+            None => {
+                return Err(validation::ValidationError::new(
+                    "E901",
+                    format!(
+                        "block {} extends an adjustment boundary at height {} and its \
+                         branch is not fully known yet",
+                        block.index, parent.index
+                    ),
+                ))
+            }
+        }
+    } else {
+        parent.nbits
+    };
+    if block.nbits != expected_nbits {
         return Err(validation::ValidationError::new(
             "E902",
             format!(
-                "block {} nbits {:#010x} does not match parent nbits {:#010x}",
-                block.index, block.nbits, parent.nbits
+                "block {} nbits {:#010x} does not match the expected {:#010x}",
+                block.index, block.nbits, expected_nbits
             ),
         ));
     }
 
+    validation::rule_block_pow(block)?;
+
     Ok(())
+}
+
+/// The `nbits` of the block that follows `parent` on the branch that ends at
+/// `parent`. The branch is the active chain up to the fork point plus the side
+/// blocks in `side_pool`. `None` when a side block of the branch is missing.
+fn branch_nbits_after(
+    chain: &Blockchain,
+    parent: &Block,
+    side_pool: &HashMap<String, Block>,
+) -> Option<u32> {
+    let on_active =
+        |b: &Block| chain.chain.get(b.index as usize).map(|a| a.hash == b.hash) == Some(true);
+    // Side blocks of the branch, from `parent` downwards (index parent.index - k).
+    let mut side: Vec<&Block> = Vec::new();
+    let mut cur = parent;
+    while !on_active(cur) {
+        side.push(cur);
+        if side.len() > side_pool.len() + 1 {
+            return None;
+        }
+        cur = side_pool.get(&cur.previous_hash)?;
+    }
+    let fork_index = cur.index; // last block that is on the active chain
+    let ts_at = |i: u64| -> Option<u128> {
+        if i <= fork_index {
+            chain.chain.get(i as usize).map(|b| b.timestamp)
+        } else if i <= parent.index {
+            side.get((parent.index - i) as usize).map(|b| b.timestamp)
+        } else {
+            None
+        }
+    };
+    Some(Blockchain::nbits_after_view(
+        parent.index,
+        parent.nbits,
+        &ts_at,
+    ))
 }
 
 /// Apply a block to the live state atomically.
@@ -814,7 +980,47 @@ fn apply_block_with_undo(chain: &mut Blockchain, block: &Block) -> Result<(), St
 /// the reference node. It is O(number of disconnected blocks), not
 /// O(chain length), so a reorganization only touches the blocks that
 /// are actually being replaced.
-fn rollback_to_height(chain: &mut Blockchain, target_height: u64) -> Result<(), String> {
+///
+/// This function is TRANSACTIONAL. It either reaches `target_height`, or it
+/// puts the chain and the state back exactly as they were (see `restore_chain`)
+/// and returns the error. If even that fails the chain is halted
+/// (`Blockchain::raise_fault`) and the error starts with `FATAL`: the caller
+/// must stop the node. It never leaves a half rolled back chain behind and
+/// never reports success after a failed recovery.
+pub fn rollback_to_height(chain: &mut Blockchain, target_height: u64) -> Result<(), String> {
+    if let Some(f) = chain.fault() {
+        return Err(format!("node halted, chain state is inconsistent: {}", f));
+    }
+    let original = chain.chain.clone();
+    match rollback_inner(chain, target_height) {
+        Ok(()) => Ok(()),
+        Err(e) => match restore_chain(chain, original) {
+            Ok(()) => Err(format!(
+                "{} (the previous chain and state were restored)",
+                e
+            )),
+            Err(re) => {
+                let msg = format!(
+                    "rollback to height {} failed ({}) and the previous state could not be restored: {}",
+                    target_height, e, re
+                );
+                chain.raise_fault(&msg);
+                eprintln!("[reorg] FATAL: {}", msg);
+                Err(format!("FATAL: {}", msg))
+            }
+        },
+    }
+}
+
+/// The rollback itself, WITHOUT recovery: on an error the chain and the state
+/// may be partly rolled back. Block by block the pair (in-memory chain, state
+/// tip marker) always changes together, so after an error the state is still
+/// at the tip of `chain.chain`, except when the fallback rebuild failed.
+/// Callers that need all-or-nothing use `rollback_to_height` or `switch_branch`.
+///
+/// The block index is NOT touched here: statuses change only in
+/// `switch_branch`, after the journal is written.
+fn rollback_inner(chain: &mut Blockchain, target_height: u64) -> Result<(), String> {
     while chain.height() > target_height {
         let n = chain.chain.len();
         if n < 2 {
@@ -829,26 +1035,365 @@ fn rollback_to_height(chain: &mut Blockchain, target_height: u64) -> Result<(), 
         };
 
         // Atomic: accounts restored/deleted, undo record removed and the
-        // tip marker moved in a single write.
-        let done = chain.state.rollback_block(tip.index, &new_tip)?;
+        // tip marker moved in a single write. The undo record is only used
+        // when the state really is the state after THIS block.
+        let mut done = chain
+            .state
+            .rollback_block_checked(tip.index, &tip.hash, &new_tip)?;
+        // The state after the undo must be the state that the parent block
+        // declares. A record that does not fit would otherwise go unnoticed
+        // below the state root activation height.
+        if done
+            && crate::consensus::rules::state_root_active(parent.index)
+            && chain.state.state_root() != parent.state_root
+        {
+            eprintln!(
+                "[reorg] undo data of block {} does not give the state of block {}",
+                tip.index, parent.index
+            );
+            done = false;
+        }
         if !done {
             eprintln!(
-                "[reorg] undo data missing for block {}; falling back to state rebuild",
+                "[reorg] undo data missing or not matching for block {}; falling back to state rebuild",
                 tip.index
             );
             chain.chain.truncate(target_height as usize + 1);
             rebuild_state_to_height(chain, target_height)?;
-            let _ = storage::set_block_status(&tip.hash, BlockStatus::ValidFork);
             chain.adjust_difficulty();
             return Ok(());
         }
 
         chain.chain.pop();
-        let _ = storage::set_block_status(&tip.hash, BlockStatus::ValidFork);
     }
 
     chain.adjust_difficulty();
     Ok(())
+}
+
+/// Check that the state database is exactly the state after the tip of the
+/// in-memory chain: the tip marker names the same block and, from the state
+/// root activation height, the computed root is the root the block declares.
+fn verify_state_matches_tip(chain: &Blockchain) -> Result<(), String> {
+    let tip = chain.chain.last().ok_or("chain is empty")?;
+    match chain.state.tip() {
+        Some(t) if t.height == tip.index && t.hash == tip.hash => {}
+        Some(t) => {
+            return Err(format!(
+                "state tip is block {} at height {}, the chain tip is block {} at height {}",
+                t.hash, t.height, tip.hash, tip.index
+            ))
+        }
+        None => return Err("the state has no tip marker".into()),
+    }
+    if crate::consensus::rules::state_root_active(tip.index) {
+        let computed = chain.state.state_root();
+        if computed != tip.state_root {
+            return Err(format!(
+                "state root {} does not match the declared root {} of block {}",
+                computed, tip.state_root, tip.index
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fast way back to `original`: roll the state back to the last block that
+/// the current chain and `original` share (undo data), then connect the blocks
+/// of `original` above it again. It only works when the state is exactly at
+/// the tip of `chain.chain` (checked first); anything else is an error and the
+/// caller falls back to a full rebuild.
+fn restore_fast(chain: &mut Blockchain, original: &[Block]) -> Result<(), String> {
+    verify_state_matches_tip(chain).map_err(|e| format!("state is not at the chain tip: {}", e))?;
+    let mut keep = 0usize;
+    while keep < chain.chain.len()
+        && keep < original.len()
+        && chain.chain[keep].hash == original[keep].hash
+    {
+        keep += 1;
+    }
+    if keep == 0 {
+        return Err("the chains do not share the genesis block".into());
+    }
+    if chain.chain.len() > keep {
+        rollback_inner(chain, (keep - 1) as u64)?;
+    }
+    for b in &original[keep..] {
+        chain.connect_block(b)?;
+        chain.chain.push(b.clone());
+    }
+    Ok(())
+}
+
+/// Put the chain and the state database back to `original`, the active chain
+/// as it was before a failed operation.
+///
+/// First the fast way (`restore_fast`); if that does not work, the state is
+/// rebuilt from the blocks. The result is VERIFIED (`verify_state_matches_tip`):
+/// an `Ok` means that the chain and the state agree again. An `Err` means they
+/// may not, and the caller has to halt the node.
+fn restore_chain(chain: &mut Blockchain, original: Vec<Block>) -> Result<(), String> {
+    if original.is_empty() {
+        return Err("the original chain is empty".into());
+    }
+    let tip_height = original[original.len() - 1].index;
+    if let Err(e) = restore_fast(chain, &original) {
+        eprintln!(
+            "[reorg] quick restore not possible ({}); rebuilding the state",
+            e
+        );
+        chain.chain = original.clone();
+        rebuild_state_to_height(chain, tip_height)
+            .map_err(|e| format!("state rebuild failed: {}", e))?;
+    }
+    chain.chain = original;
+    verify_state_matches_tip(chain)
+        .map_err(|e| format!("restored state is not consistent: {}", e))?;
+    chain.adjust_difficulty();
+    Ok(())
+}
+
+/// Why `switch_branch` did not switch.
+#[derive(Debug)]
+pub enum SwitchError {
+    /// A block of the new branch is not valid on the state it would extend.
+    /// The chain, the state and the block index are as they were.
+    Rejected(String),
+    /// The switch could not be done (for example a disk error). The chain, the
+    /// state and the block index are as they were.
+    Failed(String),
+    /// The switch failed and going back failed too. `chain.fault` is set: the
+    /// node must stop. Nothing may be processed any more; the next start
+    /// repairs the data from the block store and the reorganization journal.
+    Fatal(String),
+}
+
+impl SwitchError {
+    pub fn message(&self) -> &str {
+        match self {
+            SwitchError::Rejected(m) | SwitchError::Failed(m) | SwitchError::Fatal(m) => m,
+        }
+    }
+}
+
+/// A step of the switch that went wrong (before recovery).
+enum StepError {
+    Rejected(String),
+    Failed(String),
+}
+
+/// Replace the active blocks above `ancestor_height` by `new_blocks` (a
+/// connected branch that starts on the ancestor): roll the state back, apply
+/// the new blocks, and switch the block index. ALL OR NOTHING:
+///
+/// * before anything changes, every block of both branches is stored and the
+///   reorganization journal (`Applying`) is written;
+/// * the new blocks are validated and applied one by one on the rolled back
+///   state. On any failure the original chain is restored (`restore_chain`:
+///   in memory and in the state database, verified), the index is put back
+///   (old blocks `Active`, new blocks `ValidFork`) and the journal is removed;
+/// * after the last block the journal changes to `Committed`, the index is
+///   switched (old blocks `ValidFork`, new blocks `Active`) and the journal is
+///   removed.
+///
+/// If a recovery step fails the chain is halted (`Blockchain::raise_fault`) and
+/// `SwitchError::Fatal` is returned; the journal stays on disk, so the next
+/// start repairs the index and the state (see `storage::reorg_journal`).
+pub fn switch_branch(
+    chain: &mut Blockchain,
+    ancestor_height: u64,
+    new_blocks: &[Block],
+) -> Result<(), SwitchError> {
+    use crate::storage::reorg_journal::{self, Phase, ReorgJournal};
+
+    if let Some(f) = chain.fault() {
+        return Err(SwitchError::Fatal(format!(
+            "node halted, chain state is inconsistent: {}",
+            f
+        )));
+    }
+    let anc = ancestor_height as usize;
+    if anc >= chain.chain.len() || new_blocks.is_empty() {
+        return Err(SwitchError::Failed(
+            "reorganize: the branch does not fit the chain".into(),
+        ));
+    }
+    // The new blocks must form one connected branch on top of the ancestor.
+    let mut expected_parent = chain.chain[anc].hash.clone();
+    for (i, b) in new_blocks.iter().enumerate() {
+        if b.previous_hash != expected_parent || b.index != ancestor_height + 1 + i as u64 {
+            return Err(SwitchError::Failed(format!(
+                "reorganize: block {} does not extend the branch",
+                b.index
+            )));
+        }
+        expected_parent = b.hash.clone();
+    }
+
+    let original = chain.chain.clone();
+    let old_blocks: Vec<Block> = original[anc + 1..].to_vec();
+    let mut journal = ReorgJournal {
+        phase: Phase::Applying,
+        ancestor_height,
+        ancestor_hash: original[anc].hash.clone(),
+        old_branch: old_blocks.iter().map(|b| b.hash.clone()).collect(),
+        new_branch: new_blocks.iter().map(|b| b.hash.clone()).collect(),
+    };
+
+    // Nothing has changed yet: a failure here is a plain refusal.
+    reorg_journal::persist_branches(&old_blocks, new_blocks)
+        .map_err(|e| SwitchError::Failed(format!("reorganize: cannot store the blocks: {}", e)))?;
+    reorg_journal::write(&journal)
+        .map_err(|e| SwitchError::Failed(format!("reorganize: cannot write the journal: {}", e)))?;
+
+    // From here on the chain and the state change.
+    if let Err(step) = apply_new_branch(chain, ancestor_height, new_blocks) {
+        return Err(abort_switch(chain, original, &journal, step));
+    }
+
+    // The new branch is in place. Commit, then switch the block index.
+    journal.phase = Phase::Committed;
+    if let Err(e) = reorg_journal::write(&journal) {
+        let step = StepError::Failed(format!("reorganize: cannot write the commit record: {}", e));
+        return Err(abort_switch(chain, original, &journal, step));
+    }
+    // The journal is `Committed` now: if the status changes below fail, the
+    // state is at the new tip and the next start finishes the switch. The
+    // second attempt covers a transient error.
+    let mut switched = reorg_journal::set_statuses(&journal.old_branch, &journal.new_branch);
+    if switched.is_err() {
+        switched = reorg_journal::set_statuses(&journal.old_branch, &journal.new_branch);
+    }
+    if let Err(e) = switched {
+        return Err(fatal_switch(
+            chain,
+            format!(
+                "the block index could not be switched to the new branch: {}",
+                e
+            ),
+        ));
+    }
+    if let Err(e) = reorg_journal::clear() {
+        return Err(fatal_switch(
+            chain,
+            format!("the reorganization journal could not be removed: {}", e),
+        ));
+    }
+    Ok(())
+}
+
+/// Roll back to the ancestor and apply the new blocks (no recovery here).
+fn apply_new_branch(
+    chain: &mut Blockchain,
+    ancestor_height: u64,
+    new_blocks: &[Block],
+) -> Result<(), StepError> {
+    rollback_inner(chain, ancestor_height)
+        .map_err(|e| StepError::Failed(format!("reorganize: state rollback failed: {}", e)))?;
+    // Cumulative supply of the NEW branch. `validation::validate_block` makes
+    // this check for a block that extends the active tip, but a branch switch
+    // does not pass through it. After the rollback `chain.chain` ends at the
+    // parent of the first new block, so the sum below is the supply of that
+    // parent branch, never the supply of the blocks that are being abandoned.
+    // Only the subsidy is new money; the fees inside `reward` already exist.
+    let mut minted = chain.circulating_supply();
+    for block in new_blocks {
+        minted = match minted.checked_add(block.subsidy) {
+            Some(v) if v <= crate::consensus::spec::MAX_SUPPLY => v,
+            _ => {
+                return Err(StepError::Rejected(format!(
+                    "reorg block {} rejected: [E041] the supply of its branch would exceed MAX_SUPPLY {}",
+                    block.index,
+                    crate::consensus::spec::MAX_SUPPLY
+                )))
+            }
+        };
+        // The state now reflects the parent of this block, so the
+        // per-transaction state checks (nonce and mature balance) can
+        // be run here against the correct state.
+        if let Err(e) =
+            validation::validate_block_transactions(chain, &block.transactions, block.index)
+        {
+            return Err(StepError::Rejected(format!(
+                "reorg block {} rejected: [{}] {}",
+                block.index, e.code, e.message
+            )));
+        }
+        if let Err(e) = apply_block_with_undo(chain, block) {
+            return Err(StepError::Failed(format!(
+                "failed to apply block {} after reorg: {}",
+                block.index, e
+            )));
+        }
+        chain.chain.push(block.clone());
+        chain.adjust_difficulty();
+    }
+    Ok(())
+}
+
+/// Halt the chain after a failure that could not be undone.
+fn fatal_switch(chain: &mut Blockchain, msg: String) -> SwitchError {
+    chain.raise_fault(&msg);
+    eprintln!("[reorg] FATAL: {}", msg);
+    SwitchError::Fatal(msg)
+}
+
+/// A step of the switch failed: go back to `original` and report the failure.
+/// Chain and state are restored and verified, the index is put back to the old
+/// chain, and only then the journal is removed. If any of it fails the node is
+/// halted and the journal is left for the next start.
+fn abort_switch(
+    chain: &mut Blockchain,
+    original: Vec<Block>,
+    journal: &crate::storage::reorg_journal::ReorgJournal,
+    step: StepError,
+) -> SwitchError {
+    use crate::storage::reorg_journal;
+    let reason = match &step {
+        StepError::Rejected(m) | StepError::Failed(m) => m.clone(),
+    };
+    if let Err(e) = restore_chain(chain, original) {
+        return fatal_switch(
+            chain,
+            format!(
+                "{}; the previous chain could not be restored: {}",
+                reason, e
+            ),
+        );
+    }
+    // Old blocks are Active, new blocks are ValidFork. Normally nothing changes
+    // (the index is not touched before the commit); this repairs any drift.
+    if let Err(e) = reorg_journal::set_statuses(&journal.new_branch, &journal.old_branch) {
+        return fatal_switch(
+            chain,
+            format!("{}; the block index could not be restored: {}", reason, e),
+        );
+    }
+    if let Err(e) = reorg_journal::clear() {
+        return fatal_switch(
+            chain,
+            format!(
+                "{}; the reorganization journal could not be removed: {}",
+                reason, e
+            ),
+        );
+    }
+    match step {
+        StepError::Rejected(m) => SwitchError::Rejected(m),
+        StepError::Failed(m) => SwitchError::Failed(m),
+    }
+}
+
+/// Stop the node because the chain is halted. Used by the callers that own the
+/// process (the P2P loop and the RPC server): the in-memory chain is not
+/// written to disk, and the next start repairs the data directory.
+pub fn halt_node(reason: &str) -> ! {
+    eprintln!(
+        "[node] FATAL: the chain, the state database and the block index may not agree any more."
+    );
+    eprintln!("[node] {}", reason);
+    eprintln!("[node] The node stops now without saving. Start it again: the data directory is repaired from the block store and the reorganization journal.");
+    std::process::exit(1);
 }
 
 /// Rebuild the live state by replaying the block history from genesis
@@ -859,7 +1404,7 @@ fn rollback_to_height(chain: &mut Blockchain, target_height: u64) -> Result<(), 
 /// block is missing, and by the manual reindex path. The normal reorg
 /// path uses `rollback_to_height`, which is much faster.
 fn rebuild_state_to_height(chain: &mut Blockchain, target_height: u64) -> Result<(), String> {
-    crate::storage_legacy::rebuild_state_upto(chain, target_height)
+    crate::storage::rebuild_state_upto(chain, target_height)
 }
 
 /// Return true when orphan-related debug logging is enabled. The
@@ -888,7 +1433,9 @@ fn orphan_debug_enabled() -> bool {
 /// `XEPAY_DEBUG_ORPHANS=1` to enable it.
 fn drain_orphans(chain: &mut Blockchain, sync_state: &mut SyncState) {
     let debug = orphan_debug_enabled();
-    loop {
+    // Safety net against an endless loop: every useful pass releases at least
+    // one orphan, so more passes than the pool can hold are never needed.
+    for _ in 0..=MAX_ORPHAN_BLOCKS {
         let ready = sync_state.take_connectable_orphans(chain);
         if ready.is_empty() {
             return;
@@ -899,7 +1446,12 @@ fn drain_orphans(chain: &mut Blockchain, sync_state: &mut SyncState) {
                 .iter()
                 .find(|b| b.hash == orphan.block.previous_hash)
                 .cloned()
-                .or_else(|| sync_state.side_chain_pool.get(&orphan.block.previous_hash).cloned());
+                .or_else(|| {
+                    sync_state
+                        .side_chain_pool
+                        .get(&orphan.block.previous_hash)
+                        .cloned()
+                });
             let parent = match parent {
                 Some(p) => p,
                 None => {
@@ -909,7 +1461,12 @@ fn drain_orphans(chain: &mut Blockchain, sync_state: &mut SyncState) {
                     continue;
                 }
             };
-            if let Err(e) = validate_block_structural(chain, &parent, &orphan.block) {
+            if let Err(e) = validate_block_structural(
+                chain,
+                &parent,
+                &orphan.block,
+                &sync_state.side_chain_pool,
+            ) {
                 // The orphan was validated as a structural unit, but
                 // its parent may have changed. Drop it without
                 // punishing the peer that sent it.
@@ -946,15 +1503,13 @@ fn drain_orphans(chain: &mut Blockchain, sync_state: &mut SyncState) {
                     // because a failure at this point is not proof of
                     // misbehavior.
                     if debug {
-                        eprintln!(
-                            "[p2p] dropping orphan {} after apply failure: {}",
-                            hash, e
-                        );
+                        eprintln!("[p2p] dropping orphan {} after apply failure: {}", hash, e);
                     }
                     continue;
                 }
                 chain.chain.push(orphan.block.clone());
                 chain.adjust_difficulty();
+                chain.prune_mempool_after_block(); // drop entries the connected orphan made unusable
                 let _ = storage::save_block_only(&orphan.block);
                 let _ = storage::set_block_status(&orphan.block.hash, BlockStatus::Active);
                 sync_state.connected_block(&hash);
@@ -1033,56 +1588,38 @@ fn reorganize(chain: &mut Blockchain, sync_state: &mut SyncState) -> Result<(), 
         .cloned()
         .ok_or_else(|| "reorganize: ancestor block not found".to_string())?;
 
-    let original_chain = chain.chain.clone();
-
-    // Disconnect the old active blocks by applying their undo data in
-    // reverse order. The state is restored to the exact value it had
-    // after the ancestor block was applied.
-    rollback_to_height(chain, ancestor_block.index)
-        .map_err(|e| format!("reorganize: state rollback failed: {}", e))?;
-
-    // Demote the old active blocks above the ancestor.
-    let ancestor_index = ancestor_block.index as usize;
-    for old_block in original_chain[(ancestor_index + 1)..].iter() {
-        let _ = storage::set_block_status(&old_block.hash, BlockStatus::ValidFork);
+    // Checkpoints are final: never replace a checkpointed block.
+    if !crate::blockchain::checkpoint::reorg_allowed(ancestor_block.index, chain.height()) {
+        return Err(format!(
+            "reorganize: fork point {} is below the checkpoint at height {}",
+            ancestor_block.index,
+            crate::blockchain::checkpoint::locked_height(chain.height())
+        ));
     }
 
-    // Apply the new branch.
-    for block in &new_branch {
-        // The state now reflects the parent of this block, so the
-        // per-transaction state checks (nonce and mature balance) can
-        // be run here against the correct state.
-        if let Err(e) =
-            validation::validate_block_transactions(chain, &block.transactions, block.index)
-        {
-            // The side branch is not consistent with the state that
-            // was rolled back to. Restore the original chain and state
-            // so that the node keeps operating on the active chain,
-            // then drop every block of the side branch from the pool
-            // so that the same reorganization is not attempted again
-            // on every subsequent block.
-            chain.chain = original_chain;
-            let _ = rebuild_state_to_height(chain, chain.chain.len() as u64 - 1);
+    // The blocks that this reorganization takes off the active chain: their
+    // transactions go back to the mempool when the switch has succeeded.
+    let abandoned: Vec<Block> = chain
+        .chain
+        .get(ancestor_block.index as usize + 1..)
+        .map(|blocks| blocks.to_vec())
+        .unwrap_or_default();
+
+    // Roll back, apply the new branch and switch the block index, ALL OR
+    // NOTHING (see `switch_branch`): on a failure the original chain, state and
+    // block index are restored and verified before this function returns. The
+    // side chain pool is cleared after a plain failure so that the same
+    // reorganization is not attempted again on every subsequent block.
+    match switch_branch(chain, ancestor_block.index, &new_branch) {
+        Ok(()) => {}
+        Err(SwitchError::Rejected(m)) | Err(SwitchError::Failed(m)) => {
             sync_state.side_chain_pool.clear();
             sync_state.side_chain_order.clear();
-            return Err(format!(
-                "reorg block {} rejected: [{}] {}",
-                block.index, e.code, e.message
-            ));
+            return Err(m);
         }
-        if let Err(e) = apply_block_with_undo(chain, block) {
-            chain.chain = original_chain;
-            let _ = rebuild_state_to_height(chain, chain.chain.len() as u64 - 1);
-            sync_state.side_chain_pool.clear();
-            sync_state.side_chain_order.clear();
-            return Err(format!(
-                "failed to apply block {} after reorg: {}",
-                block.index, e
-            ));
-        }
-        chain.chain.push(block.clone());
-        chain.adjust_difficulty();
-        let _ = storage::set_block_status(&block.hash, BlockStatus::Active);
+        // Chain, state and index cannot be trusted any more: the chain is
+        // halted and the caller stops the node.
+        Err(SwitchError::Fatal(m)) => return Err(format!("FATAL: {}", m)),
     }
 
     // Rebuild the address list and mempool.
@@ -1105,27 +1642,11 @@ fn reorganize(chain: &mut Blockchain, sync_state: &mut SyncState) -> Result<(), 
     }
     chain.addresses = addresses;
 
-    // Return transactions from the abandoned branch to the mempool when
-    // still valid.
-    let mut new_mempool = Vec::new();
-    let mut mempool_timestamps = std::collections::HashMap::new();
-    for (hash, block) in sync_state.side_chain_pool.clone() {
-        if chain.chain.iter().any(|b| b.hash == hash) {
-            continue;
-        }
-        for tx in &block.transactions {
-            if validation::is_special_tx(tx) {
-                continue;
-            }
-            if validation::validate_transaction(chain, tx).is_ok() {
-                new_mempool.push(tx.clone());
-                let now = (crate::utils::now_millis() / 1000) as u64;
-                mempool_timestamps.insert(tx.txid.clone(), now);
-            }
-        }
-    }
-    chain.mempool = new_mempool;
-    chain.mempool_timestamps = mempool_timestamps;
+    // Return the transactions of the abandoned blocks to the mempool when they
+    // are still valid, and keep the transactions that were already pending. The
+    // old code took them from the side chain pool, which does not hold the
+    // abandoned blocks, and then REPLACED the mempool.
+    chain.requeue_after_reorg(&abandoned);
 
     Ok(())
 }
@@ -1166,5 +1687,72 @@ pub fn accept_block(chain: &mut Blockchain, block: Block) -> Result<(), String> 
 
     chain.chain.push(block);
     chain.adjust_difficulty();
+    chain.prune_mempool_after_block(); // drop entries the new block made unusable
     Ok(())
+}
+
+// FIX (sync stall): regression tests for the stall handling.
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    // An `Instant` that lies `secs` seconds in the past.
+    fn ago(secs: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .unwrap_or_else(Instant::now)
+    }
+
+    #[test]
+    fn request_restarts_the_stall_timer() {
+        // The peer was last heard from long ago (for example before a long
+        // header download). A new request must not be counted as stalling.
+        let mut st = PeerSyncState::new();
+        st.last_received_at = ago(600);
+        st.last_activity_at = ago(600);
+        st.request("aa");
+        assert!(!st.check_stalling(Instant::now(), BLOCK_STALLING_TIMEOUT));
+        assert!(!st.stalling);
+    }
+
+    #[test]
+    fn silent_peer_is_reported_after_the_timeout() {
+        let mut st = PeerSyncState::new();
+        st.request("aa");
+        st.last_activity_at = ago(60); // silent for longer than the timeout
+        let now = Instant::now();
+        // First call only marks the peer as stalling.
+        assert!(!st.check_stalling(now, BLOCK_STALLING_TIMEOUT));
+        assert!(st.stalling);
+        // A later call, after another full timeout, reports it.
+        let later = now + BLOCK_STALLING_TIMEOUT + Duration::from_secs(1);
+        assert!(st.check_stalling(later, BLOCK_STALLING_TIMEOUT));
+    }
+
+    #[test]
+    fn peer_that_keeps_sending_bytes_is_not_stalling() {
+        let mut st = PeerSyncState::new();
+        st.request("aa");
+        st.last_received_at = ago(30); // no block yet, but still < BLOCK_DOWNLOAD_TIMEOUT
+        st.note_activity(); // bytes are arriving right now
+        assert!(!st.check_stalling(Instant::now(), BLOCK_STALLING_TIMEOUT));
+        assert!(!st.stalling);
+    }
+
+    #[test]
+    fn given_up_hash_can_be_requested_again_after_the_cooldown() {
+        let mut sync = SyncState::new();
+        sync.register_peer(1);
+        assert!(sync.request_block(1, "h1"));
+        sync.give_up_on_stalling_peer(1);
+        // During the cooldown the hash is not requested again.
+        assert!(!sync.request_block(1, "h1"));
+        // After the cooldown the same (only) peer is asked again.
+        sync.peer_states
+            .get_mut(&1)
+            .unwrap()
+            .requested_but_not_received
+            .insert("h1".to_string(), ago(60));
+        assert!(sync.request_block(1, "h1"));
+    }
 }

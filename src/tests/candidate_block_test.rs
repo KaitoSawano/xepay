@@ -6,7 +6,7 @@ use serial_test::serial;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use xepay::blockchain::Blockchain;
-use xepay::dilithium::{address, keypair::KeyPair};
+use xepay::ed25519::{address, keypair::KeyPair};
 use xepay::storage::Account;
 use xepay::transaction::Transaction;
 
@@ -41,6 +41,7 @@ fn all_pending_txs_of_one_sender_are_mined_in_nonce_order() {
                     immature_rewards: BTreeMap::new(),
                     code: Vec::new(),
                     storage: BTreeMap::new(),
+                    auth_hash: Vec::new(),
                 },
             )
             .unwrap();

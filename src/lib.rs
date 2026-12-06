@@ -4,19 +4,19 @@
 
 //! XEPAY library crate.
 
-pub mod base58check;
+pub mod base58;
 pub mod bech32;
 pub mod block;
 pub mod blockchain;
 pub mod config;
 pub mod consensus;
 pub mod datadir;
-pub mod dilithium;
+pub mod ed25519;
 pub mod p2p;
 pub mod pow;
 pub mod rpc;
+pub mod rpc_auth;
 pub mod storage;
-pub mod storage_legacy;
 pub mod transaction;
 pub mod utils;
 pub mod validation;

@@ -19,6 +19,13 @@ fn main() {
             selected_network = Network::Test;
         } else if arg == "-regtest" || arg == "--regtest" {
             selected_network = Network::Regtest;
+        } else if xepay::config::apply_cli_option(arg).unwrap_or_else(|e| {
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }) {
+            // -rpcport=, -rpcbind= ... are applied to every later config load
+        } else if xepay::datadir::apply_path_option(arg) {
+            // -datadir=, -conf= and -pid= are applied already
         } else {
             filtered.push(arg.clone());
         }
@@ -42,7 +49,55 @@ fn main() {
         "getblockchaininfo" => rpc::call_and_print("getblockchaininfo", vec![]),
         "getnetworkinfo" => rpc::call_and_print("getnetworkinfo", vec![]),
         "getpeerinfo" => rpc::call_and_print("getpeerinfo", vec![]),
+        // addnode "node" "add|remove|onetry" (as in Bitcoin Core); `getaddnode` is the same command.
+        "addnode" | "getaddnode" => {
+            if args.len() < 4 {
+                println!("usage: xepay addnode \"<node>\" \"add|remove|onetry\"");
+                return;
+            }
+            rpc::call_and_print("addnode", vec![json!(args[2]), json!(args[3])]);
+        }
+        "getaddednodeinfo" => {
+            let params = match args.get(2) {
+                Some(n) => vec![json!(n)],
+                None => vec![],
+            };
+            rpc::call_and_print("getaddednodeinfo", params);
+        }
+        "disconnectnode" => {
+            if args.len() < 3 {
+                println!("usage: xepay disconnectnode \"<address>\" | <nodeid>");
+                return;
+            }
+            // A number is a peer id (as in `getpeerinfo`), anything else an address.
+            let param = match args[2].parse::<u64>() {
+                Ok(id) => json!(id),
+                Err(_) => json!(args[2]),
+            };
+            rpc::call_and_print("disconnectnode", vec![param]);
+        }
+        "getconnectioncount" => rpc::call_and_print("getconnectioncount", vec![]),
         "getcheckpoints" => rpc::call_and_print("getcheckpoints", vec![]),
+        "getcheckpoint" => {
+            // Optional height; default is 1000 blocks below the tip.
+            let params = match args.get(2).and_then(|s| s.parse::<u64>().ok()) {
+                Some(h) => vec![json!(h)],
+                None => vec![],
+            };
+            rpc::call_and_print("getcheckpoint", params);
+        }
+        "estimatefee" => rpc::call_and_print("estimatefee", vec![]),
+        "generatecheckpoints" => {
+            // Optional: interval between checkpoints, minimum confirmations.
+            let mut params = Vec::new();
+            if let Some(i) = args.get(2).and_then(|s| s.parse::<u64>().ok()) {
+                params.push(json!(i));
+                if let Some(d) = args.get(3).and_then(|s| s.parse::<u64>().ok()) {
+                    params.push(json!(d));
+                }
+            }
+            rpc::call_and_print("generatecheckpoints", params);
+        }
         "getblocktemplate" => {
             if args.len() < 3 {
                 println!("usage: xepay getblocktemplate \"<mining_address>\"");
@@ -197,12 +252,14 @@ fn main() {
         "sendtoaddress" => {
             if args.len() < 4 {
                 println!("usage: xepay sendtoaddress <amount> \"<to_address>\" [\"<from_address>\"] [fee_ald] [nonce]");
-                println!("  The wallet auto-selects a source address with sufficient mature balance.");
+                println!(
+                    "  The wallet auto-selects a source address with sufficient mature balance."
+                );
                 return;
             }
             let mut params = vec![json!(args[2]), json!(args[3])];
-            for i in 4..args.len() {
-                params.push(json!(args[i]));
+            for arg in args.iter().skip(4) {
+                params.push(json!(arg));
             }
             rpc::call_and_print("sendtoaddress", params);
         }
@@ -212,15 +269,15 @@ fn main() {
                 return;
             }
             let mut params = vec![json!(args[2])];
-            for i in 3..args.len() {
-                params.push(json!(args[i]));
+            for arg in args.iter().skip(3) {
+                params.push(json!(arg));
             }
             rpc::call_and_print("sendmessage", params);
         }
         "getmessages" => {
             let mut params = Vec::new();
-            for i in 2..args.len() {
-                params.push(json!(args[i]));
+            for arg in args.iter().skip(2) {
+                params.push(json!(arg));
             }
             rpc::call_and_print("getmessages", params);
         }
@@ -285,7 +342,19 @@ fn print_help() {
     println!("  getblockchaininfo                   blockchain information");
     println!("  getnetworkinfo                      network parameters");
     println!("  getpeerinfo                         list connected peers");
+    println!("  addnode \"<node>\" add|remove|onetry  add a node to the list of nodes to keep connected, remove it, or try one connection (host[:port] or ip[:port])");
+    println!("  getaddnode \"<node>\" add|remove|onetry  same as addnode");
+    println!(
+        "  getaddednodeinfo [\"<node>\"]        the added nodes and whether they are connected"
+    );
+    println!("  disconnectnode \"<address>\"|<id>    close the connection to a node (address from getpeerinfo, or its id)");
+    println!("  getconnectioncount                  number of connections to other nodes");
     println!("  getcheckpoints                      list of active checkpoints");
+    println!("  getcheckpoint [height]              print a checkpoint line for a deep block");
+    println!("  generatecheckpoints [step] [depth]  print a full checkpoint table (default: every 1000 blocks, 100 confirmations)");
+    println!(
+        "  estimatefee                         suggested fee (rises when the mempool is congested)"
+    );
     println!("  getblocktemplate \"<mining_address>\"  block template for miners");
     println!("  getblockcount                       number of blocks in the chain");
     println!("  getbestblockhash                    hash of the latest block");
@@ -311,19 +380,29 @@ fn print_help() {
     println!("  backupwallet \"<destination>\"        backup the wallet.dat file");
     println!("  encryptwallet \"<password>\"          encrypt the wallet with a password");
     println!("  walletpassphrase \"<password>\"       unlock the wallet (for testing)");
-    println!("  getaddtowallet                      use the default wallet address as the mining target");
+    println!(
+        "  getaddtowallet                      use the default wallet address as the mining target"
+    );
     println!("  getaddtoaddress \"<address>\"         set a manual mining address");
     println!("  generatetoaddress <n> \"<address>\"   mine n blocks directly to the given address");
     println!("  sendtoaddress <amount> \"<to>\"       send coins to <to>. The wallet auto-selects a source address.");
     println!("  sendmessage \"<msg>\" [from] [fee]   broadcast an on-chain message via self-send");
     println!("  getmessages [address] [start] [end]  fetch on-chain messages");
     println!("  submitblock <block_json_file>       submit a block from a JSON file");
-    println!("  dumpprivkey \"<address>\"             display the private key for the given address");
+    println!(
+        "  dumpprivkey \"<address>\"             display the private key for the given address"
+    );
     println!("  dumpwallet                          dump all wallet addresses and private keys");
     println!("  importprivkey \"<privkey>\"           import a private key into the wallet");
     println!("  getbalance [address]                compute the wallet balance");
     println!();
     println!("daemon:");
-    println!("  xepayd [-testnet|-regtest]       run the node (without mining)");
+    println!("  xepayd [-testnet|-regtest]       run the node in the foreground, Ctrl+C stops it");
+    println!(
+        "  xepayd -datadir=<dir> -conf=<file> -pid=<file> -printtoconsole   more node options"
+    );
+    println!(
+        "  xepayd -daemon                   run the node in the background (--daemon also works)"
+    );
     println!("  xepay-miner                     run the standalone miner");
 }

@@ -14,10 +14,11 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::block::Block;
-use crate::storage::block_index::{BlockIndex, BlockIndexEntry, BlockStatus};
 use crate::consensus::spec;
+use crate::storage::block_index::{is_lock_error, BlockIndex, BlockIndexEntry, BlockStatus};
 
 /// Maximum size of a single block file before rolling over to a new one.
 /// Mirrors the 128 MiB used by reference node implementations.
@@ -32,7 +33,23 @@ impl BlockStore {
     pub fn open(blocks_dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(blocks_dir).map_err(|e| e.to_string())?;
         let index_path = blocks_dir.join("index");
-        let index = BlockIndex::open(&index_path)?;
+
+        // The index is a LevelDB that only one opener can hold at a time.
+        // Another thread (RPC, P2P) may have it open for a few milliseconds;
+        // wait for it instead of failing, because callers such as
+        // `save_block_only` treat a failure here as "the block could not be
+        // persisted". Real errors are returned immediately.
+        let mut attempts = 0u32;
+        let index = loop {
+            match BlockIndex::open(&index_path) {
+                Ok(i) => break i,
+                Err(e) if is_lock_error(&e) && attempts < 200 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         Ok(BlockStore {
             blocks_dir: blocks_dir.to_path_buf(),
             index,
@@ -58,15 +75,30 @@ impl BlockStore {
     /// know whether the block belongs to the active chain or to a side
     /// branch. The active chain selection lives in the sync layer.
     pub fn write_block(&self, block: &Block, status: BlockStatus) -> Result<(), String> {
+        self.write_block_with_limit(block, status, MAX_BLOCKFILE_SIZE)
+    }
+
+    /// Same as `write_block`, with an explicit file size limit. The limit is a
+    /// STORAGE limit only (when to start the next `blk*.dat` file); it has
+    /// nothing to do with the consensus block size. Production code passes
+    /// `MAX_BLOCKFILE_SIZE`; the parameter exists so that the rollover can be
+    /// tested with small files.
+    pub fn write_block_with_limit(
+        &self,
+        block: &Block,
+        status: BlockStatus,
+        max_file_size: u64,
+    ) -> Result<(), String> {
         if self.index.contains(&block.hash) {
             return Ok(());
         }
 
         let magic = spec::current_network().magic();
         let encoded = bincode::serialize(block).map_err(|e| e.to_string())?;
-        let size = encoded.len() as u32;
+        let size = u32::try_from(encoded.len())
+            .map_err(|_| format!("block {} is too large to store", block.hash))?;
 
-        let (file_number, offset) = self.append_to_file(&magic, size, &encoded)?;
+        let (file_number, offset) = self.append_to_file(&magic, size, &encoded, max_file_size)?;
 
         self.index
             .insert(
@@ -113,6 +145,7 @@ impl BlockStore {
         magic: &[u8; 4],
         size: u32,
         payload: &[u8],
+        max_file_size: u64,
     ) -> Result<(u32, u64), String> {
         let mut file_number = self.current_file_number()?;
         let mut path = self.block_file_path(file_number);
@@ -126,8 +159,21 @@ impl BlockStore {
 
         let current_size = file.metadata().map_err(|e| e.to_string())?.len();
 
-        if current_size >= MAX_BLOCKFILE_SIZE {
-            file_number += 1;
+        // Start the next file BEFORE the record would push this one past the
+        // limit (current size + the whole record: 4 magic + 4 size + payload).
+        // The sum is checked: an overflow counts as "does not fit". A record
+        // that is larger than the limit on its own is still written, alone,
+        // into an empty file (a block must never be refused for a storage
+        // reason); the next record then rolls over.
+        let record_len = (payload.len() as u64).saturating_add(8);
+        let fits = match current_size.checked_add(record_len) {
+            Some(total) => total <= max_file_size,
+            None => false,
+        };
+        if current_size > 0 && !fits {
+            file_number = file_number
+                .checked_add(1)
+                .ok_or_else(|| "block file number overflow".to_string())?;
             path = self.block_file_path(file_number);
             file = OpenOptions::new()
                 .create(true)
@@ -139,10 +185,23 @@ impl BlockStore {
 
         let offset = file.metadata().map_err(|e| e.to_string())?.len();
 
-        file.write_all(magic).map_err(|e| e.to_string())?;
-        file.write_all(&size.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(payload).map_err(|e| e.to_string())?;
+        // Write magic + size + payload as ONE record, so that a crash cannot
+        // leave a header without its body in the middle of the file.
+        let mut record = Vec::with_capacity(8 + payload.len());
+        record.extend_from_slice(magic);
+        record.extend_from_slice(&size.to_le_bytes());
+        record.extend_from_slice(payload);
+        file.write_all(&record).map_err(|e| e.to_string())?;
         file.flush().map_err(|e| e.to_string())?;
+
+        // The block data must be on disk BEFORE the index points to it,
+        // otherwise a power loss could leave an index entry that refers to
+        // data that never reached the disk.
+        file.sync_data().map_err(|e| e.to_string())?;
+        if offset == 0 {
+            // A new block file was created: make its directory entry durable.
+            crate::datadir::sync_dir(&self.blocks_dir);
+        }
 
         Ok((file_number, offset))
     }
@@ -153,7 +212,10 @@ impl BlockStore {
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(num_str) = name.strip_prefix("blk").and_then(|s| s.strip_suffix(".dat")) {
+            if let Some(num_str) = name
+                .strip_prefix("blk")
+                .and_then(|s| s.strip_suffix(".dat"))
+            {
                 if let Ok(n) = num_str.parse::<u32>() {
                     max = max.max(n);
                 }
@@ -174,23 +236,57 @@ impl BlockStore {
         };
 
         let path = self.block_file_path(entry.file_number);
-        let mut file = File::open(&path)
-            .map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+        let mut file =
+            File::open(&path).map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+
+        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
 
         file.seek(SeekFrom::Start(entry.offset))
             .map_err(|e| e.to_string())?;
 
         let mut magic = [0u8; 4];
         file.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        // The record must carry the magic of the ACTIVE network. A record from
+        // another network (a data directory mixed up between networks) or a
+        // damaged header is refused before anything else is read from it.
+        let expected_magic = spec::current_network().magic();
+        if magic != expected_magic {
+            return Err(format!(
+                "block {} is corrupt: record at blk{:05}.dat:{} has network magic {} but this network uses {}",
+                hash,
+                entry.file_number,
+                entry.offset,
+                hex::encode(magic),
+                hex::encode(expected_magic)
+            ));
+        }
 
         let mut size_buf = [0u8; 4];
         file.read_exact(&mut size_buf).map_err(|e| e.to_string())?;
         let size = u32::from_le_bytes(size_buf) as usize;
 
+        // A corrupt size field must neither trigger a huge allocation nor a
+        // read past the end of the file.
+        let available = file_len.saturating_sub(entry.offset.saturating_add(8));
+        if size as u64 > available {
+            return Err(format!(
+                "block {} is corrupt: record at blk{:05}.dat:{} claims {} bytes but only {} are available",
+                hash, entry.file_number, entry.offset, size, available
+            ));
+        }
+
         let mut payload = vec![0u8; size];
         file.read_exact(&mut payload).map_err(|e| e.to_string())?;
 
         let block: Block = Block::from_bincode(&payload)?;
+
+        // The record must hold exactly the block the index says it holds.
+        if block.hash != hash {
+            return Err(format!(
+                "block store is corrupt: record at blk{:05}.dat:{} holds block {} but the index expects {}",
+                entry.file_number, entry.offset, block.hash, hash
+            ));
+        }
         Ok(Some(block))
     }
 

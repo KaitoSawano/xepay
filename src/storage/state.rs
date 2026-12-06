@@ -24,8 +24,8 @@ use rusty_leveldb::{LdbIterator, Options, WriteBatch, DB as LevelDB};
 use super::account::Account;
 use super::trie::{Hash32, StateTrie};
 use super::undo::UndoData;
-use xepay_crypto::sha3_256;
 use crate::consensus::rules;
+use xepay_crypto::sha3_256;
 
 /// Move every immature reward whose maturity height has been reached into
 /// the spendable balance, and keep the rest in the map. This is the only
@@ -53,6 +53,9 @@ fn settle_maturity(acc: &mut Account, current_height: u64, maturity: u64) -> Res
 /// result back into the database. The function performs no I/O and reads
 /// no global state, so it is the single source of truth for the state
 /// transition.
+// The transition needs both accounts plus every transaction field, so the
+// argument list is long on purpose (the function stays free of I/O).
+#[allow(clippy::too_many_arguments)]
 fn apply_tx_to_account(
     from_acc: &mut Account,
     to_acc: Option<&mut Account>,
@@ -63,7 +66,7 @@ fn apply_tx_to_account(
     nonce: u64,
     current_height: u64,
 ) -> Result<(), String> {
-    let maturity = rules::COINBASE_MATURITY;
+    let maturity = rules::coinbase_maturity_at(current_height);
 
     settle_maturity(from_acc, current_height, maturity)?;
 
@@ -115,7 +118,11 @@ fn apply_tx_to_account(
 /// It is moved into the spendable balance lazily by `settle_maturity`
 /// when the account is next touched. Because the immature rewards are
 /// stored in a `BTreeMap`, the encoding is deterministic.
-fn credit_reward_to_account(acc: &mut Account, reward: u64, block_height: u64) -> Result<(), String> {
+fn credit_reward_to_account(
+    acc: &mut Account,
+    reward: u64,
+    block_height: u64,
+) -> Result<(), String> {
     let entry = acc.immature_rewards.entry(block_height).or_insert(0u64);
     *entry = entry
         .checked_add(reward)
@@ -177,8 +184,10 @@ pub struct StateDB {
 
 impl StateDB {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let mut opt = Options::default();
-        opt.create_if_missing = true;
+        let opt = Options {
+            create_if_missing: true,
+            ..Options::default()
+        };
         let mut db = LevelDB::open(path, opt).map_err(|e| format!("{:?}", e))?;
 
         // Rebuild the in-memory trie from the flat store.
@@ -196,8 +205,8 @@ impl StateDB {
                 if is_meta_key(&key) {
                     continue;
                 }
-                let account: Account = rlp::decode(&value)
-                    .map_err(|e| format!("corrupt account record: {}", e))?;
+                let account: Account =
+                    rlp::decode(&value).map_err(|e| format!("corrupt account record: {}", e))?;
                 let addr = String::from_utf8_lossy(&key).to_string();
                 trie.set(leaf_key(&addr), leaf_value(&account));
             }
@@ -234,10 +243,15 @@ impl StateDB {
     /// accounts the open batch touches. A valid block must change it by
     /// exactly its subsidy: transfers and fees only move value around.
     pub fn pending_supply_delta(&self) -> Result<i128, String> {
-        fn total(a: &Account) -> u128 {
-            a.immature_rewards
-                .values()
-                .fold(a.balance as u128, |s, v| s + *v as u128)
+        // Balance plus immature rewards of one account, without wrapping.
+        fn total(a: &Account) -> Result<i128, String> {
+            let mut sum = a.balance as i128; // u64 -> i128 is lossless
+            for v in a.immature_rewards.values() {
+                sum = sum
+                    .checked_add(*v as i128) // u64 -> i128 is lossless
+                    .ok_or_else(|| "account total overflow".to_string())?;
+            }
+            Ok(sum)
         }
         let ov = self
             .overlay
@@ -249,11 +263,14 @@ impl StateDB {
             let old = match db.get(&Self::address_key(addr)) {
                 Some(v) => total(
                     &rlp::decode::<Account>(&v).map_err(|e| format!("RLP decode error: {}", e))?,
-                ),
+                )?,
                 None => 0,
             };
+            let change = total(acc)?
+                .checked_sub(old)
+                .ok_or_else(|| "supply delta overflow".to_string())?;
             delta = delta
-                .checked_add(total(acc) as i128 - old as i128)
+                .checked_add(change)
                 .ok_or_else(|| "supply delta overflow".to_string())?;
         }
         Ok(delta)
@@ -295,10 +312,28 @@ impl StateDB {
             return Ok(());
         }
         let mut db = self.db.lock().unwrap();
-        db.put(&pk_key(address), pk).map_err(|e| format!("{:?}", e))?;
+        db.put(&pk_key(address), pk)
+            .map_err(|e| format!("{:?}", e))?;
         drop(db);
-        self.trie.lock().unwrap().set(pk_leaf_key(address), sha3_256(pk));
+        self.trie
+            .lock()
+            .unwrap()
+            .set(pk_leaf_key(address), sha3_256(pk));
         Ok(())
+    }
+
+    /// The auth hash the next transaction of `address` must present: the
+    /// stored one after a rotation, otherwise the hash the address was made
+    /// from (key number 0). `None` when the address cannot be decoded.
+    /// The open block batch is read first, so a transaction that was already
+    /// applied in the same block is taken into account.
+    pub fn auth_hash_of(&self, address: &str) -> Option<Vec<u8>> {
+        if let Ok(Some(acc)) = self.get_account(address) {
+            if !acc.auth_hash.is_empty() {
+                return Some(acc.auth_hash);
+            }
+        }
+        crate::ed25519::address::address_hash20(address).map(|h| h.to_vec())
     }
 
     pub fn has_open_block(&self) -> bool {
@@ -339,7 +374,12 @@ impl StateDB {
 
     /// Atomically persist the open batch together with its undo data and
     /// the new tip marker (one synced WriteBatch).
-    pub fn commit_block(&mut self, height: u64, hash: &str, state_root: &str) -> Result<(), String> {
+    pub fn commit_block(
+        &mut self,
+        height: u64,
+        hash: &str,
+        state_root: &str,
+    ) -> Result<(), String> {
         let overlay = self
             .overlay
             .take()
@@ -373,7 +413,10 @@ impl StateDB {
             hash: hash.to_string(),
             state_root: state_root.to_string(),
         };
-        batch.put(META_TIP, &bincode::serialize(&tip).map_err(|e| e.to_string())?);
+        batch.put(
+            META_TIP,
+            &bincode::serialize(&tip).map_err(|e| e.to_string())?,
+        );
         db.write(batch, true).map_err(|e| format!("{:?}", e))?;
         drop(db);
 
@@ -391,11 +434,7 @@ impl StateDB {
     /// Atomically undo the block at `height` using the undo data stored
     /// with it. Returns Ok(false) when no undo data exists (the caller
     /// must then rebuild the state from the block history).
-    pub fn rollback_block(
-        &mut self,
-        height: u64,
-        new_tip: &StateTip,
-    ) -> Result<bool, String> {
+    pub fn rollback_block(&mut self, height: u64, new_tip: &StateTip) -> Result<bool, String> {
         if self.overlay.is_some() {
             return Err("cannot roll back while a block batch is open".to_string());
         }
@@ -404,6 +443,11 @@ impl StateDB {
             Some(v) => bincode::deserialize(&v).map_err(|e| e.to_string())?,
             None => return Ok(false),
         };
+        // The record must be the one written for this height. A record that
+        // claims another height is not used (the caller rebuilds the state).
+        if undo.height != height {
+            return Ok(false);
+        }
         let mut batch = WriteBatch::new();
         for e in &undo.entries {
             let key = Self::address_key(&e.address);
@@ -416,7 +460,10 @@ impl StateDB {
             batch.delete(&pk_key(addr));
         }
         batch.delete(&undo_key(height));
-        batch.put(META_TIP, &bincode::serialize(new_tip).map_err(|e| e.to_string())?);
+        batch.put(
+            META_TIP,
+            &bincode::serialize(new_tip).map_err(|e| e.to_string())?,
+        );
         db.write(batch, true).map_err(|e| format!("{:?}", e))?;
         drop(db);
 
@@ -436,6 +483,26 @@ impl StateDB {
             trie.remove(&pk_leaf_key(addr));
         }
         Ok(true)
+    }
+
+    /// Like `rollback_block`, but only when the tip marker of the state says
+    /// that the state is exactly after block `hash` at `height`. Undo data is
+    /// stored by height, not by block hash: after a branch switch the record
+    /// at a height can belong to another block than the one being disconnected.
+    /// If the state is not at that block nothing is changed and `Ok(false)` is
+    /// returned, which makes the caller rebuild the state from the block
+    /// history instead of applying an undo record that does not fit.
+    pub fn rollback_block_checked(
+        &mut self,
+        height: u64,
+        hash: &str,
+        new_tip: &StateTip,
+    ) -> Result<bool, String> {
+        match self.tip() {
+            Some(t) if t.height == height && t.hash == hash => {}
+            _ => return Ok(false),
+        }
+        self.rollback_block(height, new_tip)
     }
 
     fn address_key(address: &str) -> Vec<u8> {
@@ -488,8 +555,23 @@ impl StateDB {
     /// undo a state transition.
     pub fn reset(&mut self) -> Result<(), String> {
         let mut db = self.db.lock().unwrap();
+        // The crash marker goes in FIRST and is flushed: if the process dies in
+        // the middle of the deletion, the next start finds an impossible tip and
+        // rebuilds, instead of trusting a half-emptied state with an old tip.
+        let marker = StateTip {
+            height: u64::MAX,
+            hash: "rebuilding".to_string(),
+            state_root: String::new(),
+        };
+        let marker_bytes = bincode::serialize(&marker).map_err(|e| e.to_string())?;
+        db.put(META_TIP, &marker_bytes)
+            .map_err(|e| format!("{:?}", e))?;
+        db.flush().map_err(|e| format!("{:?}", e))?;
         let keys = collect_keys(&mut db)?;
         for key in keys {
+            if key.as_slice() == META_TIP {
+                continue; // keeps the marker until the rebuild writes the real tip
+            }
             db.delete(&key).map_err(|e| format!("{:?}", e))?;
         }
         db.flush().map_err(|e| format!("{:?}", e))?;
@@ -538,7 +620,7 @@ impl StateDB {
     pub fn mature_balance_at(&self, address: &str, current_height: u64) -> u64 {
         match self.get_account(address) {
             Ok(Some(acc)) => {
-                let maturity = crate::consensus::rules::COINBASE_MATURITY;
+                let maturity = crate::consensus::rules::coinbase_maturity_at(current_height);
                 let mut mature = acc.balance;
                 for (height, amount) in &acc.immature_rewards {
                     if current_height >= height.saturating_add(maturity) {
@@ -563,12 +645,14 @@ impl StateDB {
     pub fn immature_balance_of(&self, address: &str, current_height: u64) -> u64 {
         match self.get_account(address) {
             Ok(Some(acc)) => {
-                let maturity = crate::consensus::rules::COINBASE_MATURITY;
+                let maturity = crate::consensus::rules::coinbase_maturity_at(current_height);
                 acc.immature_rewards
                     .iter()
                     .filter(|(height, _)| current_height < height.saturating_add(maturity))
                     .map(|(_, amount)| *amount)
-                    .sum()
+                    // Same fold as `balance_of`: a plain `sum()` panics in a debug
+                    // build and wraps (reports too little) in a release build.
+                    .fold(0u64, |acc, x| acc.saturating_add(x))
             }
             _ => 0,
         }
@@ -614,10 +698,26 @@ impl StateDB {
         nonce: u64,
         current_height: u64,
     ) -> Result<(), String> {
-        if from == to {
-            if amount != rules::MIN_MESSAGE_AMOUNT {
-                return Err("self-transfer is only allowed for message transactions".to_string());
-            }
+        // No key rotation: the sender keeps its current auth hash.
+        self.apply_transaction_with_auth(from, to, amount, fee, nonce, current_height, &[])
+    }
+
+    /// Like `apply_transaction`, and in the SAME account write also stores
+    /// `next_auth_hash` as the new auth hash of the sender (auto key-rotation).
+    /// An empty `next_auth_hash` leaves the auth hash untouched.
+    #[allow(clippy::too_many_arguments)] // apply_transaction plus the next key announcement
+    pub fn apply_transaction_with_auth(
+        &mut self,
+        from: &str,
+        to: &str,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        current_height: u64,
+        next_auth_hash: &[u8],
+    ) -> Result<(), String> {
+        if from == to && amount != rules::min_message_amount_at(current_height) {
+            return Err("self-transfer is only allowed for message transactions".to_string());
         }
 
         if amount == 0 {
@@ -637,6 +737,9 @@ impl StateDB {
                 nonce,
                 current_height,
             )?;
+            if !next_auth_hash.is_empty() {
+                from_acc.auth_hash = next_auth_hash.to_vec(); // rotate the key
+            }
             self.update_account(from, &from_acc)?;
         } else {
             let mut to_acc = self.get_account(to)?.unwrap_or_else(empty_account);
@@ -650,6 +753,9 @@ impl StateDB {
                 nonce,
                 current_height,
             )?;
+            if !next_auth_hash.is_empty() {
+                from_acc.auth_hash = next_auth_hash.to_vec(); // rotate the key
+            }
             self.update_account(to, &to_acc)?;
             self.update_account(from, &from_acc)?;
         }
@@ -671,7 +777,11 @@ impl StateDB {
         block_height: u64,
     ) -> Result<(), String> {
         let mut acc = self.get_account(miner)?.unwrap_or_else(empty_account);
-        settle_maturity(&mut acc, block_height, rules::COINBASE_MATURITY)?;
+        settle_maturity(
+            &mut acc,
+            block_height,
+            rules::coinbase_maturity_at(block_height),
+        )?;
         credit_reward_to_account(&mut acc, reward, block_height)?;
         self.update_account(miner, &acc)
     }
@@ -695,6 +805,7 @@ fn empty_account() -> Account {
         immature_rewards: BTreeMap::new(),
         code: Vec::new(),
         storage: BTreeMap::new(),
+        auth_hash: Vec::new(),
     }
 }
 
@@ -713,4 +824,126 @@ fn collect_keys(db: &mut LevelDB) -> Result<Vec<Vec<u8>>, String> {
         keys.push(key);
     }
     Ok(keys)
+}
+
+// Arithmetic safety of the account transition: every failure is an `Err` (never
+// a panic, never a wrapped value). The caller works on copies of the accounts
+// and writes them back only after `Ok`, so an `Err` leaves the stored accounts
+// untouched.
+#[cfg(test)]
+mod arithmetic_tests {
+    use super::*;
+
+    fn account(balance: u64, nonce: u64) -> Account {
+        let mut a = empty_account();
+        a.balance = balance;
+        a.nonce = nonce;
+        a
+    }
+
+    #[test]
+    fn a_balance_that_covers_amount_and_fee_exactly_is_enough() {
+        let mut from = account(1_000 + 10, 7);
+        let mut to = account(5, 0);
+        apply_tx_to_account(&mut from, Some(&mut to), "a", "b", 1_000, 10, 7, 1)
+            .expect("exact fit");
+        assert_eq!(from.balance, 0);
+        assert_eq!(from.nonce, 8);
+        assert_eq!(to.balance, 1_005);
+    }
+
+    #[test]
+    fn one_unit_too_little_is_an_insufficient_balance_error() {
+        let mut from = account(1_000 + 10 - 1, 0);
+        let mut to = account(0, 0);
+        let e =
+            apply_tx_to_account(&mut from, Some(&mut to), "a", "b", 1_000, 10, 0, 1).unwrap_err();
+        assert!(e.contains("insufficient"), "{}", e);
+    }
+
+    #[test]
+    fn amount_plus_fee_that_overflows_is_an_error() {
+        let mut from = account(u64::MAX, 0);
+        let mut to = account(0, 0);
+        let e =
+            apply_tx_to_account(&mut from, Some(&mut to), "a", "b", u64::MAX, 1, 0, 1).unwrap_err();
+        assert!(e.contains("overflow"), "{}", e);
+    }
+
+    #[test]
+    fn a_nonce_at_the_maximum_cannot_be_incremented() {
+        let mut from = account(100, u64::MAX);
+        let mut to = account(0, 0);
+        let e =
+            apply_tx_to_account(&mut from, Some(&mut to), "a", "b", 1, 0, u64::MAX, 1).unwrap_err();
+        assert!(e.contains("nonce overflow"), "{}", e);
+    }
+
+    #[test]
+    fn a_wrong_nonce_is_an_error() {
+        let mut from = account(100, 3);
+        let mut to = account(0, 0);
+        assert!(apply_tx_to_account(&mut from, Some(&mut to), "a", "b", 1, 0, 4, 1).is_err());
+        assert!(apply_tx_to_account(&mut from, Some(&mut to), "a", "b", 1, 0, 2, 1).is_err());
+    }
+
+    #[test]
+    fn a_recipient_balance_that_would_overflow_is_an_error() {
+        let mut from = account(100, 0);
+        let mut to = account(u64::MAX, 0);
+        let e = apply_tx_to_account(&mut from, Some(&mut to), "a", "b", 1, 0, 0, 1).unwrap_err();
+        assert!(e.contains("recipient balance overflow"), "{}", e);
+    }
+
+    #[test]
+    fn a_reward_that_would_overflow_the_immature_entry_is_an_error() {
+        let mut acc = empty_account();
+        credit_reward_to_account(&mut acc, u64::MAX, 5).expect("first credit");
+        let e = credit_reward_to_account(&mut acc, 1, 5).unwrap_err();
+        assert!(e.contains("overflow"), "{}", e);
+        // Another height is a separate entry.
+        credit_reward_to_account(&mut acc, 1, 6).expect("other height");
+    }
+
+    // ---- maturity: the one place where `balance` and `immature_rewards` meet
+
+    #[test]
+    fn only_matured_rewards_move_into_the_balance() {
+        let m = rules::coinbase_maturity_at(100);
+        assert!(m > 0, "rewards must take time to mature");
+        let now = 100 + m;
+        let mut acc = account(10, 0);
+        acc.immature_rewards.insert(100, 5); // matured exactly now
+        acc.immature_rewards.insert(now, 7); // minted now: still immature
+        settle_maturity(&mut acc, now, m).expect("settle");
+        assert_eq!(acc.balance, 15);
+        assert_eq!(acc.immature_rewards.len(), 1);
+        assert_eq!(acc.immature_rewards.get(&now), Some(&7));
+    }
+
+    #[test]
+    fn a_balance_at_the_supply_cap_settles_exactly() {
+        let m = rules::coinbase_maturity_at(100);
+        let reward = crate::consensus::spec::MAX_SUPPLY / 2;
+        let mut acc = account(crate::consensus::spec::MAX_SUPPLY - reward, 0);
+        acc.immature_rewards.insert(100, reward);
+        settle_maturity(&mut acc, 100 + m, m).expect("the largest valid balance fits");
+        assert_eq!(acc.balance, crate::consensus::spec::MAX_SUPPLY);
+        assert!(acc.immature_rewards.is_empty());
+    }
+
+    #[test]
+    fn a_matured_reward_that_would_overflow_the_balance_is_an_error() {
+        let m = rules::coinbase_maturity_at(100);
+        let mut acc = account(u64::MAX, 0);
+        acc.immature_rewards.insert(100, 1);
+        let e = settle_maturity(&mut acc, 100 + m, m).unwrap_err();
+        assert!(e.contains("overflow"), "{}", e);
+        // The same failure stops a transfer: the sender's account is settled
+        // first, so the transaction is refused (the caller drops its copies).
+        let mut from = account(u64::MAX, 0);
+        from.immature_rewards.insert(100, 1);
+        let mut to = account(0, 0);
+        assert!(apply_tx_to_account(&mut from, Some(&mut to), "a", "b", 1, 0, 0, 100 + m).is_err());
+    }
 }

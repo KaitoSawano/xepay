@@ -5,7 +5,7 @@
 use serial_test::serial;
 use std::sync::Mutex;
 use xepay::blockchain::Blockchain;
-use xepay::dilithium::{address, keypair::KeyPair};
+use xepay::ed25519::{address, keypair::KeyPair};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
 

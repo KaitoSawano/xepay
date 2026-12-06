@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use xepay::block::Block;
 use xepay::blockchain::Blockchain;
 use xepay::consensus::rules;
-use xepay::dilithium::{address, keypair::KeyPair};
+use xepay::ed25519::{address, keypair::KeyPair};
 use xepay::transaction::Transaction;
 use xepay::validation;
 
@@ -120,7 +120,7 @@ fn txid_changes_when_public_key_changes() {
     let mut tx = Transaction::new(&dummy_address(), &dummy_address(), 1, 0, 0);
     let txid1 = tx.txid.clone();
     // Because public_key is now Vec<u8>, we change it to a valid dummy byte array
-    tx.public_key = vec![0xaa; 1952]; 
+    tx.public_key = vec![0xaa; 32];
     let txid2 = tx.compute_txid();
     assert_ne!(txid1, txid2);
 }

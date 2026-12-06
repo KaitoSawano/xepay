@@ -8,6 +8,46 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+/// May this address, learned from another peer, enter the address book?
+///
+/// Addresses that can never be a public node are refused: the unspecified
+/// address, loopback, multicast, broadcast and link-local ranges. Private
+/// ranges (RFC 1918, IPv6 unique-local) are refused too unless `allow_private`
+/// is set (test networks run on a LAN). Without this a peer could fill the
+/// book with `127.0.0.1` / LAN addresses and make the node dial into its own
+/// machine or network. Addresses given by the operator (`addnode`,
+/// `connect`) do not pass through here.
+pub fn is_acceptable_peer_addr(addr: &SocketAddr, allow_private: bool) -> bool {
+    use std::net::IpAddr;
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            if ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_link_local()
+            {
+                return false;
+            }
+            allow_private || !ip.is_private()
+        }
+        IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            if ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || (first & 0xffc0) == 0xfe80
+            {
+                return false;
+            }
+            allow_private || (first & 0xfe00) != 0xfc00
+        }
+    }
+}
+
 /// A single address book entry.
 #[derive(Debug, Clone)]
 pub struct AddrEntry {

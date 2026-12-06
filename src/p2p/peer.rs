@@ -22,6 +22,8 @@ pub enum ConnectionType {
     OutboundBlockRelayOnly,
     Inbound,
     Feeler,
+    /// Added by hand (`addnode`): it does not use an automatic outbound slot.
+    Manual,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +60,7 @@ impl Peer {
             ConnectionType::OutboundFullRelay
                 | ConnectionType::OutboundBlockRelayOnly
                 | ConnectionType::Feeler
+                | ConnectionType::Manual
         );
         Peer {
             id,

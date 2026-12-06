@@ -21,11 +21,18 @@ pub struct Account {
     pub code: Vec<u8>,
     // Changed from HashMap to BTreeMap for deterministic RLP encoding.
     pub storage: BTreeMap<[u8; 32], [u8; 32]>,
+    /// Hash (20 bytes) of the public key that may sign the NEXT transaction
+    /// of this account (auto key-rotation). Empty means "never rotated": the
+    /// expected key is key number 0, whose hash is part of the address itself.
+    #[serde(default)]
+    pub auth_hash: Vec<u8>,
 }
 
 impl Encodable for Account {
     fn rlp_append(&self, s: &mut RlpStream) {
-        s.begin_list(5);
+        // The auth hash is only encoded once it exists, so accounts that never
+        // rotated keep exactly the same encoding (and state root) as before.
+        s.begin_list(if self.auth_hash.is_empty() { 5 } else { 6 });
         s.append(&self.nonce);
         s.append(&self.balance);
         // The immature rewards are encoded as a list of (height, amount)
@@ -43,6 +50,9 @@ impl Encodable for Account {
             s.begin_list(2);
             s.append(&k.to_vec());
             s.append(&v.to_vec());
+        }
+        if !self.auth_hash.is_empty() {
+            s.append(&self.auth_hash);
         }
     }
 }
@@ -70,7 +80,7 @@ impl Decodable for Account {
             let item = storage_list.at(i)?;
             let key_vec: Vec<u8> = item.val_at(0)?;
             let value_vec: Vec<u8> = item.val_at(1)?;
-            
+
             // Prevent panic if data from disk is corrupted or length is wrong.
             if key_vec.len() != 32 || value_vec.len() != 32 {
                 return Err(DecoderError::Custom("invalid storage key/value length"));
@@ -82,12 +92,22 @@ impl Decodable for Account {
             value.copy_from_slice(&value_vec);
             storage.insert(key, value);
         }
+        // Optional sixth item: the auth hash (absent for accounts that never rotated).
+        let auth_hash: Vec<u8> = if rlp.item_count()? > 5 {
+            rlp.val_at(5)?
+        } else {
+            Vec::new()
+        };
+        if !auth_hash.is_empty() && auth_hash.len() != 20 {
+            return Err(DecoderError::Custom("invalid auth hash length"));
+        }
         Ok(Account {
             nonce,
             balance,
             immature_rewards,
             code,
             storage,
+            auth_hash,
         })
     }
 }

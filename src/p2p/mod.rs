@@ -14,12 +14,14 @@
 //! - Ban manager (`banman.rs`): persistent manual bans and ephemeral
 //!   discouragement of misbehaving peers.
 
+pub mod addnode;
 pub mod addr_book;
 pub mod anchors;
 pub mod banman;
 pub mod dns_seed;
 pub mod framing;
 pub mod handshake;
+pub mod header_tree;
 pub mod inv;
 pub mod message;
 pub mod network;

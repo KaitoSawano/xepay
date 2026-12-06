@@ -2,7 +2,83 @@
 // Distributed under the Apache License, see the accompanying
 // file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
 
-//! Legacy storage functions (blocks, mempool, state snapshot).
+//! Storage layer for XEPAY.
+//!
+//! Legacy storage functions (blocks, mempool, state snapshot) live in this
+//! file as well; the submodules are in `src/storage/`.
+
+pub mod account;
+pub mod block_index;
+pub mod block_store;
+pub mod reorg_journal;
+pub mod state;
+pub mod trie;
+pub mod undo;
+
+pub use account::Account;
+pub use block_index::{BlockIndex, BlockIndexEntry, BlockStatus};
+pub use block_store::BlockStore;
+pub use state::{StateDB, StateTip};
+pub use undo::{UndoData, UndoEntry};
+
+// P2P-only helper: write the block to disk without touching the state.
+// This keeps P2P from interfering with the mining process.
+pub fn save_block_only(block: &crate::block::Block) -> Result<(), String> {
+    let store =
+        BlockStore::open_default().map_err(|e| format!("failed to open block store: {}", e))?;
+    store
+        .write_block(block, BlockStatus::Active)
+        .map_err(|e| format!("failed to write block: {}", e))?;
+    Ok(())
+}
+
+/// Save a block that has been validated but does not extend the current
+/// active chain. The block is stored on disk and indexed with the
+/// `ValidFork` status, so that it can be connected later if its branch
+/// gains more chainwork.
+pub fn save_side_chain_block(block: &crate::block::Block) -> Result<(), String> {
+    let store =
+        BlockStore::open_default().map_err(|e| format!("failed to open block store: {}", e))?;
+    store
+        .write_block(block, BlockStatus::ValidFork)
+        .map_err(|e| format!("failed to write side chain block: {}", e))?;
+    Ok(())
+}
+
+/// Stale blocks that the block at `tip_height + 1` may still include as
+/// uncles: valid fork blocks stored on disk whose height lies within the uncle
+/// depth. Returns an empty list when the store cannot be read (a miner then
+/// simply mines without uncles).
+pub fn load_uncle_candidates(tip_height: u64) -> Vec<crate::block::Block> {
+    let next = tip_height.saturating_add(1);
+    let depth = crate::consensus::rules::max_uncle_depth_at(next);
+    let low = next.saturating_sub(depth);
+    let store = match BlockStore::open_default() {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let entries = match store.all_valid_forks() {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+    entries
+        .into_iter()
+        .filter(|e| e.height >= low && e.height <= tip_height)
+        .filter_map(|e| store.read_block(&e.hash).ok().flatten())
+        .collect()
+}
+
+/// Switch the status of a stored block. Used during a reorganization to
+/// demote the old active tip to `ValidFork` and promote the new tip to
+/// `Active`.
+pub fn set_block_status(hash: &str, status: BlockStatus) -> Result<(), String> {
+    let store =
+        BlockStore::open_default().map_err(|e| format!("failed to open block store: {}", e))?;
+    store
+        .set_status(hash, status)
+        .map_err(|e| format!("failed to update block status: {}", e))?;
+    Ok(())
+}
 
 use std::collections::BTreeMap;
 use std::io::{Error, Read, Write};
@@ -12,9 +88,6 @@ use crate::blockchain::Blockchain;
 use crate::consensus::genesis;
 use crate::consensus::spec;
 use crate::datadir;
-use crate::storage::Account;
-use crate::storage::block_index::BlockStatus;
-use crate::storage::BlockStore;
 use crate::validation;
 
 pub const BLOCKS_PER_FILE: usize = 1000;
@@ -70,20 +143,29 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
     let store = BlockStore::open_default()
         .map_err(|e| Error::other(format!("failed to open block store: {}", e)))?;
 
+    // A reorganization that was cut short by a crash is finished or undone
+    // BEFORE the active chain is read from the index, so that the chain that is
+    // loaded is never a mix of the old and the new branch (see `reorg_journal`).
+    let interrupted_reorg = reorg_journal::recover(&store)
+        .map_err(|e| Error::other(format!("reorganization recovery failed: {}", e)))?;
+    if let Some(phase) = interrupted_reorg {
+        eprintln!(
+            "[node] an interrupted reorganization ({:?}) was recovered from its journal",
+            phase
+        );
+    }
+
     let mut blocks = store
         .all_blocks()
         .map_err(|e| Error::other(format!("failed to read blocks: {}", e)))?;
 
-    let expected_genesis_hash =
-        genesis::expected_genesis_hash_for(spec::current_network());
+    let expected_genesis_hash = genesis::expected_genesis_hash_for(spec::current_network());
 
     // If the block store does not start with genesis, try to find it
     // among the stored blocks and prepend it. This handles datadirs that
     // were created by older versions of the code, which never persisted
     // the genesis block to the append-only store.
-    if !blocks.is_empty()
-        && (blocks[0].index != 0 || blocks[0].hash != expected_genesis_hash)
-    {
+    if !blocks.is_empty() && (blocks[0].index != 0 || blocks[0].hash != expected_genesis_hash) {
         if let Some(pos) = blocks
             .iter()
             .position(|b| b.index == 0 && b.hash == expected_genesis_hash)
@@ -114,7 +196,22 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
     }
 
     if blocks.is_empty() {
-        return Ok(Blockchain::new());
+        let mut fresh = Blockchain::new();
+        // BUG FIX: a state database that survived the loss of the block store
+        // (for example after "remove the block data and resync") must not be
+        // paired with a chain that holds only the genesis block. Its accounts
+        // belong to blocks this node no longer has, so the next block would be
+        // applied on a wrong state: a permanent bad-state-root from every peer,
+        // or a silent fork below the state-root activation height.
+        let genesis_hash = fresh.chain[0].hash.clone();
+        let stale_tip = match fresh.state.tip() {
+            Some(t) => t.height != 0 || t.hash != genesis_hash,
+            None => false,
+        };
+        if stale_tip || fresh.state.account_count() > 1 {
+            rebuild_state_upto(&mut fresh, 0).map_err(Error::other)?;
+        }
+        return Ok(fresh);
     }
 
     // If the stored chain still does not start with genesis, reconstruct
@@ -142,7 +239,7 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
             ));
         }
     }
-    if blocks[0].previous_hash != crate::consensus::rules::ZERO_HASH {
+    if blocks[0].previous_hash != crate::consensus::genesis::GENESIS_PREVIOUS_HASH {
         return Err(Error::other(
             "consensus failure: the genesis block previous_hash is not zero.",
         ));
@@ -165,15 +262,35 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
             "consensus failure: the genesis block on disk (hash {}) does not match \
              the expected genesis hash ({}). The on-disk chain was created with a \
              different genesis block. This usually means the datadir was created \
-             before a hard fork. To fix, delete the datadir and restart:\n\
+             before a hard fork that changed a genesis parameter (a new network). \
+             The old chain cannot be continued. BACK UP your wallet file first, \
+             then remove the block data and restart so the node syncs the new \
+             chain:\n\
              \n    rm -rf {}\n\
-             \nAlternatively, run with -reindex to rebuild the state from the \
-             block history. Note that -reindex alone does not replace the genesis \
-             block; if the genesis hash does not match, the datadir must be deleted.",
+             \n-reindex does not help: it does not replace the genesis block.",
             blocks[0].hash,
             expected_genesis_hash,
             datadir::as_str(&datadir::datadir())
         )));
+    }
+
+    // Structural integrity check of the stored chain: every block must sit at
+    // its own height and link to its predecessor. A gap, a duplicate height
+    // or a broken link means the block data is damaged or incomplete. By
+    // default this is reported loudly; set XEPAY_STRICT_CHAIN=1 to refuse to
+    // start instead.
+    if let Some(problem) = chain_continuity_problem(&blocks) {
+        eprintln!(
+            "[node] WARNING: block store continuity check failed: {}",
+            problem
+        );
+        eprintln!("[node] The stored chain has a gap, a duplicate height or a broken hash link.");
+        if std::env::var("XEPAY_STRICT_CHAIN").is_ok() {
+            return Err(Error::other(format!(
+                "consensus failure: the block store is not a continuous chain: {}",
+                problem
+            )));
+        }
     }
 
     let mempool = load_mempool().unwrap_or_default();
@@ -189,15 +306,9 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
 
     // A corrupt state database is not fatal: it is derived data, so it is
     // wiped and rebuilt from the block store.
-    let state = match crate::storage::StateDB::open(&db_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[node] state db unreadable ({}); recreating", e);
-            let _ = std::fs::remove_dir_all(&db_path);
-            crate::storage::StateDB::open(&db_path)
-                .map_err(|e| Error::other(format!("failed to open state db: {}", e)))?
-        }
-    };
+    // A database that is merely LOCKED by another running node is not
+    // corrupt and is never wiped (see `open_state_db`).
+    let state = open_state_db(&db_path)?;
 
     let mut chain = Blockchain {
         chain: blocks,
@@ -208,6 +319,7 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
         mempool_timestamps: std::collections::HashMap::new(),
         addresses: Vec::new(),
         state,
+        fault: None,
     };
 
     // Populate the address list from the state snapshot and from the
@@ -266,11 +378,29 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
     // The check runs on every start, not only when the state looks empty,
     // because an empty-looking state with a non-empty chain is exactly
     // the failure mode that produced a state that lags the chain tip.
+    // A malformed rule schedule must stop the node before anything else.
+    if let Err(e) = crate::consensus::rules::validate_schedule() {
+        eprintln!("[node] FATAL: invalid rule schedule: {}", e);
+        std::process::exit(1);
+    }
+    // A malformed checkpoint table must stop the node before anything else.
+    if let Err(e) = crate::blockchain::checkpoint::self_check() {
+        eprintln!("[node] FATAL: invalid checkpoint table: {}", e);
+        std::process::exit(1);
+    }
     // An explicit reindex always replays every block (and verifies each
     // declared state root); otherwise the state is recovered from its
     // atomic tip marker.
     let recovered = if reindex_requested {
         rebuild_state_from_blocks(&mut chain).map_err(|e| e.to_string())
+    } else if interrupted_reorg == Some(reorg_journal::Phase::Applying) {
+        // The crash came while the new branch was being applied: the state
+        // database can be at any point between the two branches, and the undo
+        // records are keyed by height only. It is rebuilt from the active
+        // blocks (every declared state root is verified on the way) instead
+        // of being trusted.
+        eprintln!("[node] rebuilding the state after an interrupted reorganization");
+        rebuild_state_upto(&mut chain, u64::MAX)
     } else {
         recover_state(&mut chain)
     };
@@ -278,12 +408,82 @@ pub fn load_chain() -> std::io::Result<Blockchain> {
         eprintln!("[node] FATAL: state recovery failed: {}", e);
         std::process::exit(1);
     }
+    // The difficulty is derived from the chain; recompute it after loading.
+    chain.adjust_difficulty();
+    // Checkpoints are enforced on the stored chain too, not only on new blocks.
+    if let Err(e) = crate::blockchain::checkpoint::verify_chain(&chain.chain) {
+        eprintln!("[node] FATAL: stored chain violates a checkpoint: {}", e);
+        eprintln!("[node] The data directory is corrupt, tampered with or on another fork.");
+        eprintln!("[node] Remove the block data and resync from the network.");
+        std::process::exit(1);
+    }
 
     if reindex_requested {
         eprintln!("[node] Reindex complete.");
     }
 
+    // SECURITY FIX: a mempool saved by an older build can still hold overdrawn
+    // or already-mined entries. Now that the state is ready, drop every entry
+    // that can no longer be mined so it is not relayed or mined against.
+    chain.prune_mempool_after_block();
+
     Ok(chain)
+}
+
+/// Return a description of the first structural problem in the loaded
+/// chain, or `None` when it is a continuous chain starting at genesis.
+fn chain_continuity_problem(blocks: &[Block]) -> Option<String> {
+    for i in 1..blocks.len() {
+        if blocks[i].index != i as u64 {
+            return Some(format!(
+                "position {} holds a block with height {}",
+                i, blocks[i].index
+            ));
+        }
+        if blocks[i].previous_hash != blocks[i - 1].hash {
+            return Some(format!("block {} does not link to block {}", i, i - 1));
+        }
+    }
+    None
+}
+
+/// Open the state database.
+///
+/// If it is locked by another process (for example a second `xepayd` was
+/// started on the same data directory) wait for the lock to be released and
+/// then fail WITHOUT touching the files: wiping a database that another node
+/// is still using would destroy its state. Only a database that is really
+/// unreadable is wiped and rebuilt from the block store (it is derived data).
+fn open_state_db(db_path: &std::path::Path) -> std::io::Result<crate::storage::StateDB> {
+    let mut waited = 0u32;
+    loop {
+        match crate::storage::StateDB::open(db_path) {
+            Ok(s) => return Ok(s),
+            Err(e) if crate::storage::block_index::is_lock_error(&e) => {
+                if waited >= 15 {
+                    return Err(Error::other(format!(
+                        "the state database is locked by another process ({}). \
+                         Is another xepayd already running on this data directory? \
+                         Stop it first with `./xepay stop`.",
+                        e
+                    )));
+                }
+                if waited == 0 {
+                    eprintln!(
+                        "[node] state db is locked by another process; waiting for it to be released..."
+                    );
+                }
+                waited += 1;
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            Err(e) => {
+                eprintln!("[node] state db unreadable ({}); recreating", e);
+                let _ = std::fs::remove_dir_all(db_path);
+                return crate::storage::StateDB::open(db_path)
+                    .map_err(|e| Error::other(format!("failed to open state db: {}", e)));
+            }
+        }
+    }
 }
 
 /// Return true when the on-disk state matches the chain tip.
@@ -374,6 +574,7 @@ pub fn rebuild_state_upto(chain: &mut Blockchain, target_height: u64) -> Result<
             immature_rewards: BTreeMap::new(),
             code: Vec::new(),
             storage: BTreeMap::new(),
+            auth_hash: Vec::new(),
         },
     )?;
     let end = (target_height.min(usize::MAX as u64) as usize).min(chain.chain.len() - 1);
@@ -452,14 +653,18 @@ fn recover_state(chain: &mut Blockchain) -> Result<(), String> {
         return Ok(());
     }
 
-    if st.height == tip.index + 1 {
+    if tip.index.checked_add(1) == Some(st.height) {
         let new_tip = crate::storage::StateTip {
             height: tip.index,
             hash: tip.hash.clone(),
             state_root: tip.state_root.clone(),
         };
         if chain.state.rollback_block(st.height, &new_tip)? {
-            return Ok(());
+            // The undo record is keyed by height: make sure that the state
+            // really is the state after the chain tip now.
+            if root_ok(chain, &new_tip) {
+                return Ok(());
+            }
         }
     }
     rebuild_state_upto(chain, u64::MAX)
@@ -505,7 +710,11 @@ pub fn save_state_snapshot(chain: &Blockchain) -> std::io::Result<()> {
     }
 
     let json = serde_json::to_string_pretty(&accounts).map_err(Error::other)?;
-    std::fs::write(datadir::chainstate_dir().join("state_snapshot.json"), json)
+    datadir::write_atomic(
+        &datadir::chainstate_dir().join("state_snapshot.json"),
+        json.as_bytes(),
+        false,
+    )
 }
 
 /// Write all blocks in the chain to the legacy whole-Vec block files.
@@ -563,13 +772,10 @@ pub fn load_blocks() -> std::io::Result<Vec<Block>> {
         }
 
         // Try the whole-Vec format first.
-        match bincode::deserialize::<Vec<Block>>(&buffer) {
-            Ok(mut chunk) => {
-                all.append(&mut chunk);
-                i += 1;
-                continue;
-            }
-            Err(_) => {}
+        if let Ok(mut chunk) = bincode::deserialize::<Vec<Block>>(&buffer) {
+            all.append(&mut chunk);
+            i += 1;
+            continue;
         }
 
         // Fall back to the length-prefixed append format.
@@ -578,14 +784,13 @@ pub fn load_blocks() -> std::io::Result<Vec<Block>> {
         let mut blocks = Vec::new();
         while offset + 4 <= buffer.len() {
             let len_bytes = &buffer[offset..offset + 4];
-            let len = u32::from_le_bytes([
-                len_bytes[0],
-                len_bytes[1],
-                len_bytes[2],
-                len_bytes[3],
-            ]) as usize;
+            let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
+                as usize;
             offset += 4;
-            if offset.checked_add(len).map_or(true, |end| end > buffer.len()) {
+            if offset
+                .checked_add(len)
+                .map_or(true, |end| end > buffer.len())
+            {
                 ok = false;
                 break;
             }
@@ -615,7 +820,7 @@ pub fn load_blocks() -> std::io::Result<Vec<Block>> {
 
 pub fn save_mempool(mempool: &[crate::transaction::Transaction]) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(mempool).map_err(Error::other)?;
-    std::fs::write(datadir::mempool_path(), json)
+    datadir::write_atomic(&datadir::mempool_path(), json.as_bytes(), false)
 }
 
 pub fn load_mempool() -> std::io::Result<Vec<crate::transaction::Transaction>> {

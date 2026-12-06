@@ -27,6 +27,7 @@ fn fake_tx(i: usize, fee: u64) -> Transaction {
         note: String::new(),
         public_key: Vec::new(),
         signature: Vec::new(),
+        next_auth_hash: Vec::new(),
         output_script: String::new(),
     }
 }

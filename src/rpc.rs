@@ -2,15 +2,14 @@
 // Distributed under the Apache License, see the accompanying
 // file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
 
-//! RPC server and client for XEPAY.
-
 use crate::blockchain::{self, Blockchain};
 use crate::config::Config;
 use crate::consensus;
 use crate::consensus::spec::Network;
 use crate::datadir;
-use crate::dilithium::{address, keypair::KeyPair};
-use crate::p2p::network::{NetworkCommand, PeerRegistry};
+use crate::ed25519::{address, keypair::KeyPair};
+use crate::p2p::addnode::{self, AddedNodeList};
+use crate::p2p::network::{NetworkCommand, PeerInfo, PeerRegistry};
 use crate::pow;
 use crate::storage;
 use crate::transaction::Transaction;
@@ -21,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock};
 
 pub const DEFAULT_RPC_ADDR: &str = "127.0.0.1:7554";
@@ -46,11 +45,236 @@ pub struct RpcResponse {
 
 impl RpcResponse {
     pub fn ok(result: Value) -> Self {
-        RpcResponse { ok: true, result, error: String::new() }
+        RpcResponse {
+            ok: true,
+            result,
+            error: String::new(),
+        }
     }
 
     pub fn err(msg: &str) -> Self {
-        RpcResponse { ok: false, result: Value::Null, error: msg.to_string() }
+        RpcResponse {
+            ok: false,
+            result: Value::Null,
+            error: msg.to_string(),
+        }
+    }
+}
+
+/// Largest accepted RPC request body (bytes).
+const MAX_RPC_BODY: usize = 32 * 1024 * 1024;
+
+/// Time a client has to send the whole request head (request line and
+/// headers). A client that is slower is disconnected, so a connection that
+/// sends one byte at a time cannot hold a thread.
+const RPC_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time a client has to send the request body once the head was accepted.
+const RPC_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time the node waits for a client to take the response.
+const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest accepted line of the request head (bytes, line end included).
+pub const MAX_HTTP_LINE: usize = 8 * 1024;
+/// Largest accepted request head in total (bytes).
+pub const MAX_HTTP_HEAD: usize = 16 * 1024;
+/// Largest accepted number of header lines.
+pub const MAX_HTTP_HEADERS: usize = 64;
+
+/// Why a request head was refused.
+#[derive(Debug)]
+pub enum HeadError {
+    /// The connection failed or timed out while the head was read.
+    Io(std::io::Error),
+    /// The head is malformed or too large (answered with HTTP 400).
+    Bad(&'static str),
+}
+
+impl From<std::io::Error> for HeadError {
+    fn from(e: std::io::Error) -> Self {
+        HeadError::Io(e)
+    }
+}
+
+/// The two header values of a request that the RPC server acts on.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RequestHead {
+    /// Value of the `Authorization` header (empty if there is none).
+    pub authorization: String,
+    /// Value of the `Content-Length` header (0 if there is none).
+    pub content_length: usize,
+}
+
+/// Read one line of the request head into `line` (without its `\r\n`) and
+/// return how many bytes were consumed. At most `MAX_HTTP_LINE` bytes are
+/// read, so a client that never sends a line end cannot make the node buffer
+/// without bound.
+fn read_head_line<R: BufRead>(r: &mut R, line: &mut Vec<u8>) -> Result<usize, HeadError> {
+    line.clear();
+    let n = r
+        .by_ref()
+        .take(MAX_HTTP_LINE as u64 + 1)
+        .read_until(b'\n', line)?;
+    if n == 0 {
+        return Err(HeadError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "connection closed before the end of the request head",
+        )));
+    }
+    if n > MAX_HTTP_LINE {
+        return Err(HeadError::Bad("HTTP header line too long"));
+    }
+    // Only CRLF ends a line: a bare LF or an unterminated line is refused, so
+    // that this server and a proxy in front of it cannot read one request
+    // differently.
+    if !line.ends_with(b"\r\n") {
+        return Err(HeadError::Bad("malformed HTTP header"));
+    }
+    line.truncate(line.len() - 2);
+    // No control characters (NUL, a stray CR or LF) inside a line.
+    if line.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(HeadError::Bad("malformed HTTP header"));
+    }
+    Ok(n)
+}
+
+/// A header field name is an HTTP token (RFC 9110, section 5.6.2).
+fn is_token(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Read and check the request line and the headers.
+///
+/// The head is limited in line length, in total size and in the number of
+/// headers. Malformed lines, a duplicated `Authorization` or `Content-Length`,
+/// a `Content-Length` that is not a plain number, and `Transfer-Encoding`
+/// (which this server does not implement) are refused: a request that can be
+/// read in more than one way is never acted on.
+pub fn read_request_head<R: BufRead>(r: &mut R) -> Result<RequestHead, HeadError> {
+    let mut line: Vec<u8> = Vec::with_capacity(256);
+
+    // Request line: `METHOD TARGET HTTP/1.x`. The method and target are not
+    // used (the body is the call), but the line must have this shape.
+    let mut total = read_head_line(r, &mut line)?;
+    {
+        let parts: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
+        let ok = parts.len() == 3
+            && parts[0].len() <= 16
+            && is_token(parts[0])
+            && !parts[1].is_empty()
+            && (parts[2] == b"HTTP/1.1" || parts[2] == b"HTTP/1.0");
+        if !ok {
+            return Err(HeadError::Bad("malformed HTTP request line"));
+        }
+    }
+
+    let mut authorization: Option<String> = None;
+    let mut content_length: Option<usize> = None;
+    let mut count = 0usize;
+    loop {
+        total = total.saturating_add(read_head_line(r, &mut line)?);
+        if total > MAX_HTTP_HEAD {
+            return Err(HeadError::Bad("HTTP header too large"));
+        }
+        if line.is_empty() {
+            break; // the empty line ends the head
+        }
+        count += 1;
+        if count > MAX_HTTP_HEADERS {
+            return Err(HeadError::Bad("too many HTTP headers"));
+        }
+        let colon = match line.iter().position(|&b| b == b':') {
+            Some(i) => i,
+            None => return Err(HeadError::Bad("malformed HTTP header")),
+        };
+        let (name, rest) = line.split_at(colon);
+        // A name with a space in front of the colon, or a line that starts
+        // with a space (an obsolete folded line), is not a token.
+        if !is_token(name) {
+            return Err(HeadError::Bad("malformed HTTP header"));
+        }
+        let value = match std::str::from_utf8(&rest[1..]) {
+            Ok(v) => v.trim_matches([' ', '\t']),
+            Err(_) => return Err(HeadError::Bad("malformed HTTP header")),
+        };
+        if name.eq_ignore_ascii_case(b"authorization") {
+            if authorization.is_some() {
+                return Err(HeadError::Bad("duplicate Authorization header"));
+            }
+            authorization = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            if content_length.is_some() {
+                return Err(HeadError::Bad("duplicate Content-Length header"));
+            }
+            // Digits only: no sign, no space, no hex, no empty value.
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HeadError::Bad("invalid Content-Length"));
+            }
+            match value.parse::<usize>() {
+                Ok(n) => content_length = Some(n),
+                Err(_) => return Err(HeadError::Bad("invalid Content-Length")),
+            }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            return Err(HeadError::Bad("Transfer-Encoding is not supported"));
+        }
+    }
+    Ok(RequestHead {
+        authorization: authorization.unwrap_or_default(),
+        content_length: content_length.unwrap_or(0),
+    })
+}
+
+/// A client socket whose reads stop at a fixed point in time. The timeout is
+/// set again before every read, so a client that sends slowly does not extend
+/// it: the whole head (or body) has to arrive before `deadline`.
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "RPC request timed out",
+            ));
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+/// One of the connection slots of the RPC server; the slot is free again when
+/// this value is dropped (also when the connection thread panics).
+pub struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl ConnectionSlot {
+    /// Take a slot unless `max` connections are active already.
+    pub fn acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<ConnectionSlot> {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(ConnectionSlot(active.clone())),
+                Err(seen) => current = seen,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -67,15 +291,11 @@ fn get_or_create_cookie() -> std::io::Result<String> {
     let cookie = format!("__cookie__:{}", random);
 
     datadir::ensure_dirs()?;
-    std::fs::write(&path, &cookie)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(&path, perms)?;
-    }
+    // The cookie is the RPC secret: it is created owner-only (0600) from the
+    // first byte and replaced atomically. (It used to be written with the
+    // default mode and restricted afterwards, which left a short window where
+    // other local users could read it.)
+    datadir::write_atomic(&path, cookie.as_bytes(), true)?;
 
     Ok(cookie)
 }
@@ -94,7 +314,16 @@ pub fn call(method: &str, params: Vec<Value>) -> std::io::Result<RpcResponse> {
 pub fn call_at(cfg: &Config, method: &str, params: Vec<Value>) -> std::io::Result<RpcResponse> {
     let mut stream = TcpStream::connect(&cfg.rpc_addr)?;
 
-    let auth = match read_cookie_for_client() {
+    // With rpcpassword set the client logs in with it, otherwise with the cookie.
+    let login = if cfg.rpc_password.is_empty() {
+        read_cookie_for_client()
+    } else {
+        Ok(crate::rpc_auth::basic_header(
+            &cfg.rpc_user,
+            &cfg.rpc_password,
+        ))
+    };
+    let auth = match login {
         Ok(c) => c,
         Err(_) => {
             return Err(std::io::Error::new(
@@ -104,12 +333,18 @@ pub fn call_at(cfg: &Config, method: &str, params: Vec<Value>) -> std::io::Resul
         }
     };
 
-    let req = RpcRequest { method: method.to_string(), params };
+    let req = RpcRequest {
+        method: method.to_string(),
+        params,
+    };
     let body = serde_json::to_string(&req).unwrap();
 
     let request = format!(
         "POST / HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n{}",
-        cfg.rpc_addr, auth, body.len(), body
+        cfg.rpc_addr,
+        auth,
+        body.len(),
+        body
     );
 
     stream.write_all(request.as_bytes())?;
@@ -166,8 +401,25 @@ fn to_aldian(amount: u64) -> String {
     amount.to_string()
 }
 
-fn parse_amount(s: &str) -> Result<u64, String> {
-    parse_xepc(s)
+/// Parse an RPC amount. A bare number is in XEPC (`1.5`). A unit may follow
+/// (any letter case, a space is optional): `1.5 xepc`, or the smallest unit
+/// `150000000 aldian` / `150000000 ald`, which takes whole numbers only.
+pub fn parse_amount(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let (number, unit) = (s[..split].trim(), s[split..].trim().to_ascii_lowercase());
+    match unit.as_str() {
+        "" | "xepc" => parse_xepc(number),
+        "ald" | "aldian" => {
+            if number.is_empty() || !number.bytes().all(|c| c.is_ascii_digit()) {
+                return Err("an amount in the smallest unit must be a whole number".into());
+            }
+            number
+                .parse::<u64>()
+                .map_err(|_| format!("invalid amount: {}", number))
+        }
+        other => Err(format!("unknown unit '{}' (use xepc or aldian/ald)", other)),
+    }
 }
 
 fn select_source_address(
@@ -186,7 +438,7 @@ fn select_source_address(
         if wallet.get_entry(from).is_none() {
             return Err(format!("from address {} not found in wallet", from));
         }
-        let bal = chain.mature_balance_at(from, current_height);
+        let bal = chain.spendable_balance_at(from, current_height); // mature balance minus pending spend
         if bal >= need {
             return Ok(from.to_string());
         }
@@ -201,7 +453,7 @@ fn select_source_address(
         if entry.address == to {
             continue;
         }
-        let bal = chain.mature_balance_at(&entry.address, current_height);
+        let bal = chain.spendable_balance_at(&entry.address, current_height); // mature balance minus pending spend
         if bal < need {
             continue;
         }
@@ -218,9 +470,13 @@ fn select_source_address(
     let mut details: Vec<String> = Vec::new();
     let mut total_available: u64 = 0;
     for entry in &wallet.entries {
-        let bal = chain.mature_balance_at(&entry.address, current_height);
+        let bal = chain.spendable_balance_at(&entry.address, current_height); // mature balance minus pending spend
         total_available = total_available.saturating_add(bal);
-        let marker = if entry.address == to { " (destination)" } else { "" };
+        let marker = if entry.address == to {
+            " (destination)"
+        } else {
+            ""
+        };
         details.push(format!("{} = {} ald{}", entry.address, bal, marker));
     }
     if details.is_empty() {
@@ -240,9 +496,13 @@ struct RpcState {
     shutdown: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
     cookie: String,
+    /// `Authorization` value of the `rpcuser` / `rpcpassword` login, if one is set.
+    basic_auth: Option<String>,
     wallet_password: Arc<RwLock<Option<String>>>,
     peer_registry: PeerRegistry,
     network_cmd_tx: mpsc::Sender<NetworkCommand>,
+    /// Nodes added with `addnode add` (the network loop connects to them).
+    added_nodes: AddedNodeList,
 }
 
 impl RpcState {
@@ -254,6 +514,10 @@ impl RpcState {
 pub struct RpcServer {
     state: Arc<RpcState>,
     rpc_addr: String,
+    /// Most connections served at the same time (`rpcmaxconnections`).
+    max_connections: usize,
+    /// Connections being served now.
+    active: Arc<AtomicUsize>,
 }
 
 impl RpcServer {
@@ -264,13 +528,26 @@ impl RpcServer {
         network_cmd_tx: mpsc::Sender<NetworkCommand>,
         network: Network,
     ) -> Self {
-        let is_local = cfg.rpc_addr.starts_with("127.0.0.1") || cfg.rpc_addr.starts_with("localhost");
+        let is_local =
+            cfg.rpc_addr.starts_with("127.0.0.1") || cfg.rpc_addr.starts_with("localhost");
         if !is_local {
             panic!(
-                "SECURITY ERROR: RPC is bound to {} but cookie authentication is only safe for local connections. Use an SSH tunnel or a reverse proxy with TLS for remote access.",
+                "SECURITY ERROR: RPC is bound to {} but password and cookie authentication are only safe for local connections. Use an SSH tunnel or a reverse proxy with TLS for remote access.",
                 cfg.rpc_addr
             );
         }
+
+        if let Err(e) = crate::rpc_auth::validate(&cfg.rpc_user, &cfg.rpc_password) {
+            panic!("Invalid RPC login: {}", e);
+        }
+        let basic_auth = if cfg.rpc_password.is_empty() {
+            None
+        } else {
+            Some(crate::rpc_auth::basic_header(
+                &cfg.rpc_user,
+                &cfg.rpc_password,
+            ))
+        };
 
         let cookie = match get_or_create_cookie() {
             Ok(c) => c,
@@ -283,11 +560,25 @@ impl RpcServer {
             shutdown: Arc::new(AtomicBool::new(false)),
             interrupt: Arc::new(AtomicBool::new(false)),
             cookie,
+            basic_auth,
             wallet_password: Arc::new(RwLock::new(None)),
             peer_registry,
             network_cmd_tx,
+            added_nodes: addnode::new_list(),
         });
-        RpcServer { state, rpc_addr: cfg.rpc_addr.clone() }
+        RpcServer {
+            state,
+            rpc_addr: cfg.rpc_addr.clone(),
+            max_connections: cfg
+                .rpc_max_connections
+                .clamp(1, crate::config::MAX_RPC_MAX_CONNECTIONS),
+            active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// The list of added nodes; hand it to the network loop so `addnode` takes effect.
+    pub fn added_nodes(&self) -> AddedNodeList {
+        self.state.added_nodes.clone()
     }
 
     pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
@@ -298,7 +589,13 @@ impl RpcServer {
         let listener = TcpListener::bind(&self.rpc_addr)?;
         let _ = listener.set_nonblocking(true);
         println!("[rpc] listening on {}", self.rpc_addr);
-        println!("[rpc] authentication: cookie file at {}", datadir::as_str(&datadir::cookie_path()));
+        println!(
+            "[rpc] authentication: cookie file at {}",
+            datadir::as_str(&datadir::cookie_path())
+        );
+        if self.state.basic_auth.is_some() {
+            println!("[rpc] authentication: rpcuser / rpcpassword are accepted too");
+        }
 
         loop {
             if self.state.shutdown.load(Ordering::SeqCst) {
@@ -307,18 +604,40 @@ impl RpcServer {
 
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let state = self.state.clone();
-                    std::thread::spawn(move || {
-                        let mut handler = RpcHandler { state };
-                        if let Err(e) = handler.handle(stream) {
-                            eprintln!("[rpc] connection error: {}", e);
+                    // One thread per connection, but never more than
+                    // `max_connections` at a time: the rest is turned away.
+                    let slot = match ConnectionSlot::acquire(&self.active, self.max_connections) {
+                        Some(slot) => slot,
+                        None => {
+                            reject_busy(stream);
+                            continue;
                         }
-                    });
+                    };
+                    let state = self.state.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("rpc-conn".to_string())
+                        .spawn(move || {
+                            let _slot = slot; // freed when the thread ends
+                            let mut handler = RpcHandler { state };
+                            if let Err(e) = handler.handle(stream) {
+                                eprintln!("[rpc] connection error: {}", e);
+                            }
+                        });
+                    // If no thread can be started the closure is dropped, which
+                    // closes the connection and frees the slot.
+                    if let Err(e) = spawned {
+                        eprintln!("[rpc] cannot start a connection thread: {}", e);
+                    }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => eprintln!("[rpc] accept failed: {}", e),
+                Err(e) => {
+                    eprintln!("[rpc] accept failed: {}", e);
+                    // A persistent failure (for example no free file
+                    // descriptors) must not turn this loop into a busy loop.
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         }
         Ok(())
@@ -331,38 +650,64 @@ struct RpcHandler {
 
 impl RpcHandler {
     fn handle(&mut self, stream: TcpStream) -> std::io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut line = String::new();
+        // A socket from a non-blocking listener can be non-blocking itself on
+        // some platforms; the timeouts below need blocking reads and writes.
+        stream.set_nonblocking(false)?;
+        stream.set_write_timeout(Some(RPC_WRITE_TIMEOUT))?;
+        let mut reader = BufReader::new(DeadlineStream {
+            stream: stream.try_clone()?,
+            deadline: Instant::now() + RPC_HEAD_TIMEOUT,
+        });
 
-        let mut auth_header = String::new();
-        let mut content_length = 0;
+        // The head is read under a time limit and size limits, and nothing
+        // is acted on before it was read completely and found well formed.
+        let head = match read_request_head(&mut reader) {
+            Ok(h) => h,
+            Err(HeadError::Io(e)) => return Err(e),
+            Err(HeadError::Bad(why)) => {
+                let resp = RpcResponse::err(why);
+                write_http_response(stream, 400, &resp)?;
+                return Ok(());
+            }
+        };
+        let auth_header = head.authorization;
+        let content_length = head.content_length;
 
-        loop {
-            line.clear();
-            reader.read_line(&mut line)?;
-            if line == "\r\n" || line.is_empty() {
-                break;
-            }
-            if line.starts_with("Authorization:") {
-                auth_header = line.trim_start_matches("Authorization:").trim().to_string();
-            }
-            if line.starts_with("Content-Length:") {
-                content_length = line
-                    .trim_start_matches("Content-Length:")
-                    .trim()
-                    .parse()
-                    .unwrap_or(0);
-            }
-        }
-
-        if auth_header != self.state.cookie {
+        // Both comparisons always run and take the same time for any input.
+        let cookie_ok =
+            crate::rpc_auth::ct_eq(auth_header.as_bytes(), self.state.cookie.as_bytes());
+        let login_ok = match &self.state.basic_auth {
+            Some(b) => crate::rpc_auth::ct_eq(auth_header.as_bytes(), b.as_bytes()),
+            None => false,
+        };
+        if !(cookie_ok || login_ok) {
             let resp = RpcResponse::err("RPC authentication failed");
             write_http_response(stream, 401, &resp)?;
             return Ok(());
         }
 
-        let mut buf = vec![0; content_length];
-        reader.read_exact(&mut buf)?;
+        // A request body is a JSON call: refuse a size that is only meant to
+        // make the node reserve memory.
+        if content_length > MAX_RPC_BODY {
+            let resp = RpcResponse::err("request too large");
+            write_http_response(stream, 400, &resp)?;
+            return Ok(());
+        }
+
+        // The body gets its own time limit and is read as it arrives: memory
+        // is only used for bytes that were really received, not for the size
+        // that the client announced.
+        reader.get_mut().deadline = Instant::now() + RPC_BODY_TIMEOUT;
+        let mut buf = Vec::new();
+        let got = (&mut reader)
+            .take(content_length as u64)
+            .read_to_end(&mut buf)?;
+        if got != content_length {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed before the end of the request body",
+            ));
+        }
         let body = String::from_utf8_lossy(&buf);
 
         let req: RpcRequest = match serde_json::from_str(&body) {
@@ -385,7 +730,13 @@ impl RpcHandler {
             "getblockchaininfo" => self.m_getblockchaininfo(),
             "getnetworkinfo" => self.m_getnetworkinfo(),
             "getpeerinfo" => self.m_getpeerinfo(),
+            "addnode" | "getaddnode" => self.m_addnode(req),
+            "getaddednodeinfo" => self.m_getaddednodeinfo(req),
+            "disconnectnode" => self.m_disconnectnode(req),
+            "getconnectioncount" => self.m_getconnectioncount(),
             "getcheckpoints" => m_getcheckpoints(),
+            "getcheckpoint" => self.m_getcheckpoint(req),
+            "generatecheckpoints" => self.m_generatecheckpoints(req),
             "getblocktemplate" => self.m_getblocktemplate(req),
             "submitblock" => self.m_submitblock(req),
             "getbalance" => self.m_getbalance(req),
@@ -447,13 +798,154 @@ impl RpcHandler {
 
     fn m_getpeerinfo(&self) -> RpcResponse {
         let reg = self.state.peer_registry.lock().unwrap();
-        let peers: Vec<Value> = reg.iter().map(|p| json!({
-            "id": p.id,
-            "addr": p.addr,
-            "outbound": p.outbound,
-            "state": p.state,
-        })).collect();
+        let peers: Vec<Value> = reg
+            .iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "addr": p.addr,
+                    "outbound": p.outbound,
+                    "state": p.state,
+                })
+            })
+            .collect();
         RpcResponse::ok(json!(peers))
+    }
+
+    /// `addnode "node" "add|remove|onetry"` (same meaning as in Bitcoin Core).
+    fn m_addnode(&self, req: &RpcRequest) -> RpcResponse {
+        let usage = "usage: addnode \"node\" \"add|remove|onetry\"";
+        let node = match req.params.first().and_then(|v| v.as_str()) {
+            Some(s) => s,
+            None => return RpcResponse::err(usage),
+        };
+        let command = match req.params.get(1).and_then(|v| v.as_str()) {
+            Some(s) => s,
+            None => return RpcResponse::err(usage),
+        };
+        let port = self.state.network.default_port();
+        match command {
+            "add" => match addnode::add(&self.state.added_nodes, node, port) {
+                Ok(_) => RpcResponse::ok(Value::Null),
+                Err(e) => RpcResponse::err(&e),
+            },
+            "remove" => match addnode::remove(&self.state.added_nodes, node, port) {
+                Ok(_) => RpcResponse::ok(Value::Null),
+                Err(e) => RpcResponse::err(&e),
+            },
+            "onetry" => match addnode::normalize_node(node, port) {
+                Ok(n) => match self
+                    .state
+                    .network_cmd_tx
+                    .blocking_send(NetworkCommand::ConnectOnce(n))
+                {
+                    Ok(()) => RpcResponse::ok(Value::Null),
+                    Err(_) => RpcResponse::err("Error: the network loop is not running"),
+                },
+                Err(e) => RpcResponse::err(&e),
+            },
+            _ => RpcResponse::err("addnode command must be one of: add, remove, onetry"),
+        }
+    }
+
+    /// `getaddednodeinfo ( "node" )`: the added nodes and whether they are connected.
+    fn m_getaddednodeinfo(&self, req: &RpcRequest) -> RpcResponse {
+        let port = self.state.network.default_port();
+        let mut list = addnode::snapshot(&self.state.added_nodes);
+        if let Some(filter) = req.params.first().and_then(|v| v.as_str()) {
+            let n = match addnode::normalize_node(filter, port) {
+                Ok(n) => n,
+                Err(e) => return RpcResponse::err(&e),
+            };
+            list.retain(|x| x.eq_ignore_ascii_case(&n));
+            if list.is_empty() {
+                return RpcResponse::err("Error: Node has not been added.");
+            }
+        }
+        // Copy the registry first: resolving a name below must not hold its lock.
+        let peers: Vec<PeerInfo> = self.state.peer_registry.lock().unwrap().clone();
+        let out: Vec<Value> = list
+            .iter()
+            .map(|node| {
+                let addresses: Vec<Value> = addnode::resolve_blocking(node)
+                    .iter()
+                    .map(|a| {
+                        let text = a.to_string();
+                        let link = match peers
+                            .iter()
+                            .find(|p| p.addr == text && p.state != "Disconnected")
+                        {
+                            Some(p) if p.outbound => "outbound",
+                            Some(_) => "inbound",
+                            None => "false",
+                        };
+                        json!({"address": text, "connected": link})
+                    })
+                    .collect();
+                let connected = addresses.iter().any(|a| a["connected"] != json!("false"));
+                json!({"addednode": node, "connected": connected, "addresses": addresses})
+            })
+            .collect();
+        RpcResponse::ok(json!(out))
+    }
+
+    /// `disconnectnode "address" | nodeid`: close one connection.
+    fn m_disconnectnode(&self, req: &RpcRequest) -> RpcResponse {
+        let port = self.state.network.default_port();
+        let address = req
+            .params
+            .first()
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let node_id = req
+            .params
+            .get(1)
+            .and_then(|v| v.as_u64())
+            .or_else(|| req.params.first().and_then(|v| v.as_u64()));
+        let peers: Vec<PeerInfo> = self.state.peer_registry.lock().unwrap().clone();
+        let not_found = "Error: Node not found in connected nodes";
+        let cmd = match (address, node_id) {
+            (Some(_), Some(_)) => {
+                return RpcResponse::err("Only one of address and nodeid should be provided.")
+            }
+            (None, None) => return RpcResponse::err("Either address or nodeid must be provided."),
+            (None, Some(id)) => {
+                if !peers.iter().any(|p| p.id == id) {
+                    return RpcResponse::err(not_found);
+                }
+                NetworkCommand::DisconnectId(id)
+            }
+            (Some(a), None) => {
+                let n = match addnode::normalize_node(a, port) {
+                    Ok(n) => n,
+                    Err(e) => return RpcResponse::err(&e),
+                };
+                let candidates: Vec<String> = match n.parse::<std::net::SocketAddr>() {
+                    Ok(sa) => vec![sa.to_string()],
+                    Err(_) => addnode::resolve_blocking(&n)
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect(),
+                };
+                match peers
+                    .iter()
+                    .find(|p| candidates.iter().any(|c| c.eq_ignore_ascii_case(&p.addr)))
+                {
+                    Some(p) => NetworkCommand::DisconnectAddress(p.addr.clone()),
+                    None => return RpcResponse::err(not_found),
+                }
+            }
+        };
+        match self.state.network_cmd_tx.blocking_send(cmd) {
+            Ok(()) => RpcResponse::ok(Value::Null),
+            Err(_) => RpcResponse::err("Error: the network loop is not running"),
+        }
+    }
+
+    /// `getconnectioncount`: number of connections to other nodes.
+    fn m_getconnectioncount(&self) -> RpcResponse {
+        let n = self.state.peer_registry.lock().unwrap().len();
+        RpcResponse::ok(json!(n))
     }
 
     fn m_stop(&mut self) -> RpcResponse {
@@ -479,7 +971,10 @@ impl RpcHandler {
                     chain.nbits
                 );
                 println!("[node]   mempool    : {} transactions", chain.mempool.len());
-                println!("[node]   location   : {}", datadir::as_str(&datadir::datadir()));
+                println!(
+                    "[node]   location   : {}",
+                    datadir::as_str(&datadir::datadir())
+                );
                 println!("[node] Blockchain data saved successfully.");
             }
             Err(e) => {
@@ -526,16 +1021,18 @@ impl RpcHandler {
             "era": c.current_era(),
             "subsidy_halving_interval": consensus::subsidy_halving_interval(),
             "blocks_until_halving": c.blocks_until_halving(),
-            "pow_target_spacing_secs": consensus::pow_target_spacing_secs(),
-            "pow_target_timespan_secs": consensus::pow_target_timespan_secs(),
+            "pow_target_spacing_secs": crate::consensus::rules::target_spacing_at(c.height() + 1),
+            "pow_target_timespan_secs": crate::consensus::rules::retarget_interval_at(c.height() + 1)
+                * crate::consensus::rules::target_spacing_at(c.height() + 1),
             "miner_confirmation_window": consensus::miner_confirmation_window(),
-            "difficulty_adjust_interval": consensus::difficulty_adjust_interval(),
+            "difficulty_adjust_interval": crate::consensus::rules::retarget_interval_at(c.height() + 1),
             "mempool_len": c.mempool.len(),
             "mempool_size_bytes": c.mempool_size_bytes(),
             "min_relay_fee_per_byte": blockchain::MIN_RELAY_FEE_PER_BYTE,
-            "checkpoints_count": blockchain::checkpoint::CHECKPOINTS.len(),
+            "checkpoints_count": blockchain::checkpoint::list().len(),
             "checkpoints_highest": blockchain::checkpoint::highest(),
             "consensus_fingerprint": self.state.fingerprint(),
+            "rules_fingerprint": consensus::rules_fingerprint_for(self.state.network),
             "datadir": datadir::as_str(&datadir::datadir()),
             "total_chainwork": c.total_chainwork().to_string(),
         }))
@@ -556,22 +1053,25 @@ impl RpcHandler {
         let current_height = c.height();
         let era_interval = consensus::subsidy_halving_interval();
         let current_era = current_height / era_interval;
-        let max_eras = consensus::max_eras() as u64;
 
         let mut remaining_blocks: u64 = 0;
         let mut era_reward = consensus::initial_reward();
 
-        for era in current_era..max_eras {
+        // No era limit: the loop ends when the reward reaches 0 by itself.
+        let mut era = current_era;
+        loop {
             let blocks_in_era = if era == current_era {
                 era_interval - (current_height % era_interval)
             } else {
                 era_interval
             };
             remaining_blocks += blocks_in_era;
-            era_reward = era_reward
-                .saturating_mul(consensus::reward_reduction_numerator())
+            era_reward = era_reward.saturating_mul(consensus::reward_reduction_numerator())
                 / consensus::reward_reduction_denominator();
-            if era_reward == 0 { break; }
+            if era_reward == 0 {
+                break;
+            }
+            era += 1;
         }
 
         RpcResponse::ok(json!({
@@ -603,7 +1103,7 @@ impl RpcHandler {
             "verificationprogress": 1.0,
             "initialblockdownload": false,
             "pruned": false,
-            "checkpoints_count": blockchain::checkpoint::CHECKPOINTS.len(),
+            "checkpoints_count": blockchain::checkpoint::list().len(),
             "checkpoints_highest": blockchain::checkpoint::highest(),
             "mempool_len": c.mempool.len(),
             "mempool_size_bytes": c.mempool_size_bytes(),
@@ -615,7 +1115,18 @@ impl RpcHandler {
             "era": c.current_era(),
             "subsidy_halving_interval": consensus::subsidy_halving_interval(),
             "blocks_until_halving": c.blocks_until_halving(),
-            "difficulty_adjust_interval": consensus::difficulty_adjust_interval(),
+            // Interval that applies to the next block (2,400 blocks = 10 hours).
+            "difficulty_adjust_interval": crate::consensus::rules::retarget_interval_at(c.height() + 1),
+            "retarget_timespan_hours": crate::consensus::rules::retarget_interval_at(c.height() + 1)
+                * crate::consensus::rules::target_spacing_at(c.height() + 1)
+                / 3600,
+            "pow_algorithm": if crate::consensus::rules::xephash_active(c.height() + 1) {
+                "xephash"
+            } else {
+                "sha3-256"
+            },
+            "xephash_activation_height": crate::consensus::rules::xephash_activation_height(),
+            "state_root_activation_height": crate::consensus::rules::state_root_activation_height(),
             "consensus_fingerprint": self.state.fingerprint(),
             "datadir": datadir::as_str(&datadir::datadir()),
             "total_chainwork": c.total_chainwork().to_string(),
@@ -650,12 +1161,28 @@ impl RpcHandler {
         // batch (the live state is never touched). The same call yields
         // the post-block state root the miner must commit to.
         let candidates = c.mempool.clone();
-        let (mempool_snapshot, total_fees, state_root) =
-            match c.build_block_candidate(candidates, &mining_address, next_height, subsidy) {
-                Ok(v) => v,
-                Err(e) => return RpcResponse::err(&format!("template failed: {}", e)),
-            };
-        let reward = match subsidy.checked_add(total_fees) {
+        // Stale blocks the new block may include as uncles (their miners are
+        // paid out of the subsidy; the state root below already reflects it).
+        let forks = crate::storage::load_uncle_candidates(c.height());
+        let uncles = c.select_uncles(&forks, next_height);
+        let (mempool_snapshot, total_fees, state_root) = match c.build_block_candidate_with_uncles(
+            candidates,
+            &mining_address,
+            next_height,
+            subsidy,
+            &uncles,
+        ) {
+            Ok(v) => v,
+            Err(e) => return RpcResponse::err(&format!("template failed: {}", e)),
+        };
+        let uncle_paid = match crate::block::Block::uncles_total_for(subsidy, uncles.len()) {
+            Some(v) => v,
+            None => return RpcResponse::err("uncle reward overflow"),
+        };
+        let reward = match subsidy
+            .checked_sub(uncle_paid)
+            .and_then(|n| n.checked_add(total_fees))
+        {
             Some(v) => v,
             None => return RpcResponse::err("block reward overflow"),
         };
@@ -679,6 +1206,7 @@ impl RpcHandler {
             "total_fees_xepc": to_coin(total_fees),
             "total_fees_ald": to_aldian(total_fees),
             "mempool": mempool_snapshot,
+            "uncles": uncles,
             "min_relay_fee_per_byte": blockchain::MIN_RELAY_FEE_PER_BYTE,
         }))
     }
@@ -699,6 +1227,10 @@ impl RpcHandler {
             if chain.chain.iter().any(|b| b.hash == block.previous_hash) {
                 println!("[rpc] submitblock: potential reorg detected, calling handle_reorg");
                 let result = crate::p2p::sync::SyncState::handle_reorg(&mut chain, block.clone());
+                // A reorganization that failed and could not be undone halts the node.
+                if let Some(reason) = chain.fault() {
+                    crate::p2p::sync::halt_node(reason);
+                }
                 drop(chain);
                 return match result {
                     Ok(_) => {
@@ -736,8 +1268,10 @@ impl RpcHandler {
 
         chain.chain.push(block.clone());
         chain.adjust_difficulty();
-        chain.mempool.clear();
-        chain.mempool_timestamps.clear();
+        // SECURITY/USABILITY FIX: only drop transactions that are now stale
+        // (mined or nonce already used). The old code cleared the whole
+        // mempool, deleting every other user's pending transaction.
+        chain.prune_mempool_after_block(); // drops mined entries and entries the sender can no longer afford
 
         block.log_add_to_wallet();
 
@@ -1060,7 +1594,7 @@ impl RpcHandler {
                 "nbits": format!("{:#010x}", chain.nbits),
                 "pow_limit": consensus::pow_limit(),
                 "signature_algo": consensus::signature_algo(),
-                "checkpoints_count": blockchain::checkpoint::CHECKPOINTS.len(),
+                "checkpoints_count": blockchain::checkpoint::list().len(),
                 "consensus_fingerprint": self.state.fingerprint(),
             })),
             Err(e) => RpcResponse::ok(json!({
@@ -1096,6 +1630,7 @@ impl RpcHandler {
                         "note": tx.note,
                         "is_message": tx.is_message_tx(),
                         "public_key": hex::encode(&tx.public_key),
+                        "next_auth_hash": hex::encode(&tx.next_auth_hash),
                         "signature": hex::encode(&tx.signature),
                         "output_script": tx.output_script,
                         "in_mempool": false,
@@ -1141,6 +1676,7 @@ impl RpcHandler {
                     "note": tx.note,
                     "is_message": tx.is_message_tx(),
                     "public_key": hex::encode(&tx.public_key),
+                    "next_auth_hash": hex::encode(&tx.next_auth_hash),
                     "signature": hex::encode(&tx.signature),
                     "output_script": tx.output_script,
                     "in_mempool": true,
@@ -1174,6 +1710,7 @@ impl RpcHandler {
                         "note": tx.note,
                         "is_message": tx.is_message_tx(),
                         "public_key": hex::encode(&tx.public_key),
+                        "next_auth_hash": hex::encode(&tx.next_auth_hash),
                         "signature": hex::encode(&tx.signature),
                         "block_hash": block.hash,
                         "block_height": block.index,
@@ -1197,6 +1734,7 @@ impl RpcHandler {
                     "note": tx.note,
                     "is_message": tx.is_message_tx(),
                     "public_key": hex::encode(&tx.public_key),
+                    "next_auth_hash": hex::encode(&tx.next_auth_hash),
                     "signature": hex::encode(&tx.signature),
                     "in_mempool": true,
                 }));
@@ -1258,7 +1796,11 @@ impl RpcHandler {
             total_amount = total_amount.saturating_add(tx.amount);
             total_fee = total_fee.saturating_add(tx.fee);
         }
-        let avg_fee = if count > 0 { total_fee / count as u64 } else { 0 };
+        let avg_fee = if count > 0 {
+            total_fee / count as u64
+        } else {
+            0
+        };
         RpcResponse::ok(json!({
             "size": count,
             "size_bytes": chain.mempool_size_bytes(),
@@ -1273,7 +1815,7 @@ impl RpcHandler {
             "default_fee_xepc": to_coin(DEFAULT_FEE_XEPC),
             "default_fee_ald": to_aldian(DEFAULT_FEE_XEPC),
             "max_txs": blockchain::MEMPOOL_MAX_TXS,
-            "block_capacity_txs": crate::consensus::rules::MAX_TX_PER_BLOCK,
+            "block_capacity_txs": crate::consensus::rules::max_tx_per_block_at(chain.height() + 1),
             "next_block_fee_rate_ald_per_byte": chain.next_block_fee_rate(),
         }))
     }
@@ -1292,7 +1834,7 @@ impl RpcHandler {
             "suggested_fee_ald": to_aldian(fee),
             "typical_tx_size_bytes": blockchain::TYPICAL_TX_SIZE_BYTES,
             "mempool_txs": chain.mempool.len(),
-            "block_capacity_txs": crate::consensus::rules::MAX_TX_PER_BLOCK,
+            "block_capacity_txs": crate::consensus::rules::max_tx_per_block_at(chain.height() + 1),
             "congested": rate > 0,
         }))
     }
@@ -1348,10 +1890,14 @@ impl RpcHandler {
                 previous_chainwork,
                 total_fees,
                 state_root,
+                uncles,
             ) = {
                 let mut chain = self.state.chain.blocking_write();
                 let prev = chain.chain.last().unwrap().clone();
-                let next_index = prev.index + 1;
+                let next_index = match prev.index.checked_add(1) {
+                    Some(v) => v,
+                    None => return RpcResponse::err("block index overflow"),
+                };
                 let subsidy = Blockchain::calculate_reward(next_index);
 
                 if chain.circulating_supply().saturating_add(subsidy) > consensus::max_supply() {
@@ -1363,11 +1909,15 @@ impl RpcHandler {
                 // while the (long) proof of work runs, so an interrupt or
                 // crash cannot leave a half-applied block behind.
                 let candidates = chain.mempool.clone();
-                let (valid_txs, total_fees, root) =
-                    match chain.build_block_candidate(candidates, &addr, next_index, subsidy) {
-                        Ok(v) => v,
-                        Err(e) => return RpcResponse::err(&format!("failed to build block: {}", e)),
-                    };
+                // Include stale blocks as uncles when the rules allow it.
+                let forks = crate::storage::load_uncle_candidates(chain.height());
+                let uncles = chain.select_uncles(&forks, next_index);
+                let (valid_txs, total_fees, root) = match chain.build_block_candidate_with_uncles(
+                    candidates, &addr, next_index, subsidy, &uncles,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return RpcResponse::err(&format!("failed to build block: {}", e)),
+                };
 
                 (
                     next_index,
@@ -1378,6 +1928,7 @@ impl RpcHandler {
                     prev.chainwork,
                     total_fees,
                     root,
+                    uncles,
                 )
             };
 
@@ -1391,7 +1942,7 @@ impl RpcHandler {
                 addr.clone(),
                 previous_chainwork,
             ) {
-                Ok(b) => b.with_state_root(state_root),
+                Ok(b) => b.with_uncles(uncles).with_state_root(state_root),
                 Err(e) => {
                     return RpcResponse::err(&format!("failed to create block: {}", e));
                 }
@@ -1404,16 +1955,17 @@ impl RpcHandler {
 
             {
                 let mut chain = self.state.chain.blocking_write();
-                if chain.chain.last().map(|t| t.hash.as_str()) != Some(block.previous_hash.as_str()) {
+                if chain.chain.last().map(|t| t.hash.as_str()) != Some(block.previous_hash.as_str())
+                {
                     println!("[rpc] tip changed while mining; discarding block");
                     continue;
                 }
                 if let Err(e) = chain.connect_block(&block) {
                     return RpcResponse::err(&format!("block rejected: {}", e));
                 }
-                chain.mempool.retain(|t| !block.transactions.iter().any(|b| b.txid == t.txid));
                 chain.chain.push(block.clone());
                 chain.adjust_difficulty();
+                chain.prune_mempool_after_block(); // drops mined entries and entries the sender can no longer afford
                 block.log_add_to_wallet();
                 if let Err(e) = storage::save_chain(&mut chain) {
                     return RpcResponse::err(&format!("failed to save chain: {}", e));
@@ -1469,7 +2021,7 @@ impl RpcHandler {
 
         // Estimate transaction size based on the new raw byte format.
         // 2 inputs (from/to) + amount + fee + nonce + signature + public key + overhead.
-        let estimated_tx_size: u64 = 5_400;
+        let estimated_tx_size: u64 = blockchain::TYPICAL_TX_SIZE_BYTES;
 
         let fee: u64 = if let Some(custom) = req.params.get(3).and_then(|v| v.as_u64()) {
             if custom == 0 {
@@ -1493,15 +2045,14 @@ impl RpcHandler {
                 },
                 None => match req.params[0].as_f64() {
                     Some(v) => {
-                        if !(v > 0.0) {
+                        // `<= 0.0` plus the NaN test keeps rejecting NaN, as `!(v > 0.0)` did.
+                        if v <= 0.0 || v.is_nan() {
                             return RpcResponse::err("amount must be greater than zero");
                         }
                         let s = format!("{:.8}", v);
                         match parse_amount(&s) {
                             Ok(v) => v,
-                            Err(e) => {
-                                return RpcResponse::err(&format!("invalid amount: {}", e))
-                            }
+                            Err(e) => return RpcResponse::err(&format!("invalid amount: {}", e)),
                         }
                     }
                     None => return RpcResponse::err("invalid amount"),
@@ -1551,7 +2102,7 @@ impl RpcHandler {
         let amount_ald: u64 = if is_sendall {
             let chain = self.state.chain.blocking_read();
             let height = chain.height();
-            let bal = chain.mature_balance_at(&from_address, height);
+            let bal = chain.spendable_balance_at(&from_address, height); // mature balance minus pending spend
 
             // FIX: Use checked_sub to prevent underflow if bal <= fee
             match bal.checked_sub(fee) {
@@ -1591,8 +2142,8 @@ impl RpcHandler {
         };
 
         let mut tx = Transaction::new(&entry.address, &to, amount_ald, fee, nonce);
-        // Leave the public key out when the sender's key is already
-        // registered on chain (smaller transaction, smaller blockchain).
+        // With key rotation the registry is never active, so this is always
+        // true: every transaction carries its own 32 byte public key.
         let include_key = {
             let c = self.state.chain.blocking_read();
             let next_h = c.height().saturating_add(1);
@@ -1605,10 +2156,9 @@ impl RpcHandler {
         let txid = tx.txid.clone();
 
         let mut chain = self.state.chain.blocking_write();
-        if !chain.add_transaction(tx.clone()) {
-            return RpcResponse::err(
-                "transaction rejected by mempool (RBF, eviction, or dynamic min relay fee)",
-            );
+        if let Err(reason) = chain.add_transaction_checked(tx.clone()) {
+            return RpcResponse::err(&format!("transaction rejected by mempool: {}", reason));
+            // say why it was refused
         }
 
         let now = now_millis();
@@ -1662,10 +2212,10 @@ impl RpcHandler {
         if message.is_empty() {
             return RpcResponse::err("message must not be empty");
         }
-        if message.len() > crate::consensus::rules::MAX_MESSAGE_LEN {
+        if message.len() > crate::consensus::rules::max_message_len_latest() {
             return RpcResponse::err(&format!(
                 "message exceeds {} bytes",
-                crate::consensus::rules::MAX_MESSAGE_LEN
+                crate::consensus::rules::max_message_len_latest()
             ));
         }
 
@@ -1706,13 +2256,19 @@ impl RpcHandler {
             custom
         } else {
             let chain = self.state.chain.blocking_read();
-            let estimated_size = 5_400u64.saturating_add(message.len() as u64);
+            let estimated_size =
+                blockchain::TYPICAL_TX_SIZE_BYTES.saturating_add(message.len() as u64);
             chain.suggested_fee(estimated_size)
         };
 
         let entry = match wallet.get_entry(&from_address) {
             Some(e) => e.clone(),
-            None => return RpcResponse::err(&format!("source address {} not found in wallet", from_address)),
+            None => {
+                return RpcResponse::err(&format!(
+                    "source address {} not found in wallet",
+                    from_address
+                ))
+            }
         };
 
         let nonce = {
@@ -1725,8 +2281,8 @@ impl RpcHandler {
             Err(e) => return RpcResponse::err(&format!("failed to build message tx: {}", e)),
         };
 
-        // Leave the public key out when the sender's key is already
-        // registered on chain (smaller transaction, smaller blockchain).
+        // With key rotation the registry is never active, so this is always
+        // true: every transaction carries its own 32 byte public key.
         let include_key = {
             let c = self.state.chain.blocking_read();
             let next_h = c.height().saturating_add(1);
@@ -1739,8 +2295,9 @@ impl RpcHandler {
         let txid = tx.txid.clone();
 
         let mut chain = self.state.chain.blocking_write();
-        if !chain.add_transaction(tx.clone()) {
-            return RpcResponse::err("transaction rejected by mempool (RBF, eviction, or dynamic min relay fee)");
+        if let Err(reason) = chain.add_transaction_checked(tx.clone()) {
+            return RpcResponse::err(&format!("transaction rejected by mempool: {}", reason));
+            // say why it was refused
         }
 
         let now = now_millis();
@@ -1763,7 +2320,7 @@ impl RpcHandler {
             "txid": txid,
             "from": entry.address,
             "to": entry.address,
-            "amount_ald": crate::consensus::rules::MIN_MESSAGE_AMOUNT,
+            "amount_ald": crate::consensus::rules::min_message_amount_latest(),
             "fee_xepc": to_coin(fee),
             "fee_ald": to_aldian(fee),
             "nonce": nonce,
@@ -1774,7 +2331,11 @@ impl RpcHandler {
     }
 
     fn m_getmessages(&self, req: &RpcRequest) -> RpcResponse {
-        let filter_addr = req.params.first().and_then(|v| v.as_str()).map(|s| s.to_string());
+        let filter_addr = req
+            .params
+            .first()
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let start_height = req.params.get(1).and_then(|v| v.as_u64()).unwrap_or(0);
         let end_height = req.params.get(2).and_then(|v| v.as_u64());
 
@@ -1782,14 +2343,22 @@ impl RpcHandler {
         let mut messages: Vec<Value> = Vec::new();
 
         for block in &chain.chain {
-            if block.index < start_height { continue; }
+            if block.index < start_height {
+                continue;
+            }
             if let Some(end) = end_height {
-                if block.index > end { continue; }
+                if block.index > end {
+                    continue;
+                }
             }
             for tx in &block.transactions {
-                if !tx.is_message_tx() { continue; }
+                if !tx.is_message_tx() {
+                    continue;
+                }
                 if let Some(addr) = &filter_addr {
-                    if &tx.from != addr { continue; }
+                    if &tx.from != addr {
+                        continue;
+                    }
                 }
                 let msg = match tx.extract_message() {
                     Some(m) => m,
@@ -1813,9 +2382,13 @@ impl RpcHandler {
         }
 
         for tx in &chain.mempool {
-            if !tx.is_message_tx() { continue; }
+            if !tx.is_message_tx() {
+                continue;
+            }
             if let Some(addr) = &filter_addr {
-                if &tx.from != addr { continue; }
+                if &tx.from != addr {
+                    continue;
+                }
             }
             let msg = match tx.extract_message() {
                 Some(m) => m,
@@ -2030,11 +2603,81 @@ impl RpcHandler {
     }
 }
 
+impl RpcHandler {
+    /// Print a whole checkpoint table for the active chain: one entry every
+    /// `interval` blocks (default 1000), only blocks buried by at least
+    /// `depth` confirmations (default 100). Paste the lines into the list of
+    /// the network in `blockchain::checkpoint`.
+    fn m_generatecheckpoints(&self, req: &RpcRequest) -> RpcResponse {
+        let interval = req
+            .params
+            .first()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1000)
+            .max(10);
+        let depth = req.params.get(1).and_then(|v| v.as_u64()).unwrap_or(100);
+        let chain = self.state.chain.blocking_read();
+        let tip = chain.height();
+        let mut lines: Vec<String> = Vec::new();
+        let mut h = interval;
+        while h.saturating_add(depth) <= tip {
+            if let Some(b) = chain.chain.get(h as usize) {
+                lines.push(format!(
+                    "Checkpoint {{ height: {}, hash: \"{}\" }},",
+                    b.index, b.hash
+                ));
+            }
+            h = match h.checked_add(interval) {
+                Some(v) => v,
+                None => break,
+            };
+        }
+        RpcResponse::ok(json!({
+            "network": crate::consensus::spec::current_network().name(),
+            "tip": tip,
+            "count": lines.len(),
+            "lines": lines,
+        }))
+    }
+
+    /// Print a checkpoint line for a deep block of the active chain, ready to
+    /// paste into `blockchain::checkpoint` (default: 1000 blocks below the tip).
+    fn m_getcheckpoint(&self, req: &RpcRequest) -> RpcResponse {
+        let chain = self.state.chain.blocking_read();
+        let tip = chain.height();
+        let height = req
+            .params
+            .first()
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| tip.saturating_sub(1000));
+        if height == 0 || height > tip {
+            return RpcResponse::err("height must be between 1 and the chain tip");
+        }
+        match chain.chain.get(height as usize) {
+            Some(b) => RpcResponse::ok(json!({
+                "height": b.index,
+                "hash": b.hash,
+                "rust_line": format!("Checkpoint {{ height: {}, hash: \"{}\" }},", b.index, b.hash),
+                "confirmations": tip - b.index,
+                "hint": "paste the line into the checkpoint list of this network in src/blockchain.rs",
+            })),
+            None => RpcResponse::err("block not found"),
+        }
+    }
+}
+
 fn m_getcheckpoints() -> RpcResponse {
-    let items: Vec<Value> = blockchain::checkpoint::CHECKPOINTS
-        .iter()
-        .map(|c| json!({"height": c.height, "hash": c.hash}))
-        .collect();
+    // The genesis block is checkpoint 0 and is always enforced.
+    let mut items: Vec<Value> = vec![json!({
+        "height": 0,
+        "hash": blockchain::checkpoint::genesis_hash(),
+        "genesis": true,
+    })];
+    items.extend(
+        blockchain::checkpoint::list()
+            .iter()
+            .map(|c| json!({"height": c.height, "hash": c.hash})),
+    );
     RpcResponse::ok(json!(items))
 }
 
@@ -2302,6 +2945,7 @@ fn write_http_response(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let header = format!(
@@ -2312,4 +2956,13 @@ fn write_http_response(
     stream.write_all(body.as_bytes())?;
     stream.flush()?;
     Ok(())
+}
+
+/// Answer a connection that came in while all slots were taken, and close it.
+/// The reply is a few bytes into an empty socket buffer; the short write
+/// timeout makes sure that even a hostile client cannot stall the accept loop.
+fn reject_busy(stream: TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = write_http_response(stream, 503, &RpcResponse::err("too many RPC connections"));
 }

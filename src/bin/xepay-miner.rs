@@ -18,8 +18,7 @@ fn main() {
         rpc::DEFAULT_RPC_ADDR
     );
 
-    let target_address =
-        std::env::var("XEPC_MINE_FOR").unwrap_or_else(|_| "UNKNOWN".to_string());
+    let target_address = std::env::var("XEPC_MINE_FOR").unwrap_or_else(|_| "UNKNOWN".to_string());
 
     if target_address == "UNKNOWN" {
         println!("[miner] XEPC_MINE_FOR is not set. Set it to a valid XEPAY address.");
@@ -27,7 +26,8 @@ fn main() {
     }
 
     loop {
-        let template = match rpc::call("getblocktemplate", vec![serde_json::json!(target_address)]) {
+        let template = match rpc::call("getblocktemplate", vec![serde_json::json!(target_address)])
+        {
             Ok(r) if r.ok => r.result,
             Ok(r) => {
                 println!("[miner] node rejected the request: {}", r.error);
@@ -60,13 +60,31 @@ fn main() {
             }
         };
 
-        let subsidy_ald = template["subsidy_ald"].as_str().unwrap_or("0").parse::<u64>().unwrap_or(0);
-        let total_fees_ald = template["total_fees_ald"].as_str().unwrap_or("0").parse::<u64>().unwrap_or(0);
-        let reward_ald = template["reward_ald"].as_str().unwrap_or("0").parse::<u64>().unwrap_or(0);
+        let subsidy_ald = template["subsidy_ald"]
+            .as_str()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .unwrap_or(0);
+        let total_fees_ald = template["total_fees_ald"]
+            .as_str()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .unwrap_or(0);
+        let reward_ald = template["reward_ald"]
+            .as_str()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .unwrap_or(0);
 
         let mempool: Vec<Transaction> =
             serde_json::from_value(template["mempool"].clone()).unwrap_or_default();
 
+        // Uncles chosen by the node (header-only blocks); the node already
+        // applied their rewards to the state root of the template.
+        let uncles: Vec<Block> =
+            serde_json::from_value(template["uncles"].clone()).unwrap_or_default();
+
+        let block_previous_hash = previous_hash.clone(); // for the tip watcher below
         let mut block = match Block::new_for(
             height,
             previous_hash,
@@ -77,9 +95,9 @@ fn main() {
             target_address.clone(),
             previous_chainwork,
         ) {
-            Ok(b) => b.with_state_root(
-                template["state_root"].as_str().unwrap_or("").to_string(),
-            ),
+            Ok(b) => b
+                .with_uncles(uncles)
+                .with_state_root(template["state_root"].as_str().unwrap_or("").to_string()),
             Err(e) => {
                 println!("[miner] failed to create block: {}", e);
                 std::thread::sleep(std::time::Duration::from_secs(1));
@@ -94,9 +112,38 @@ fn main() {
             );
         }
 
-        if !xepay::pow::mine(&mut block, nbits) {
-            println!("[miner] mining failed: nonce exhausted");
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        // Mine in a helper thread; this thread watches the node and stops the
+        // work as soon as the chain tip changes (somebody else found a block),
+        // so no hash power is wasted on a stale block.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mined = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let ok = xepay::pow::mine_interruptible(&mut block, nbits, Some(&stop));
+                stop.store(true, std::sync::atomic::Ordering::SeqCst); // tell the watcher we are done
+                ok
+            });
+            let mut waited = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                waited += 1;
+                if waited % 2 == 0 {
+                    // Every second: has the tip moved? (cheap read-only call)
+                    if let Ok(r) = rpc::call("getbestblockhash", vec![]) {
+                        if r.ok {
+                            let tip = r.result.as_str().unwrap_or("");
+                            if !tip.is_empty() && tip != block_previous_hash.as_str() {
+                                println!("[miner] chain tip changed; restarting with new work");
+                                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+            }
+            worker.join().unwrap_or(false)
+        });
+        if !mined {
+            // Interrupted (new tip) or nonce space exhausted: fetch fresh work.
+            std::thread::sleep(std::time::Duration::from_millis(200));
             continue;
         }
 

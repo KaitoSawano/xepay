@@ -4,7 +4,7 @@
 
 //! Proof-of-work consensus parameters for XEPAY.
 
-/// Genesis nBits. This value is 0x1e0ffff0.
+/// Genesis nBits. This value is 0x1e0ffff0 (5 leading zero hex digits).
 pub const GENESIS_NBITS: u32 = 0x1e0ffff0;
 
 /// The proof-of-work limit for Mainnet and Testnet.
@@ -16,14 +16,23 @@ pub const POW_LIMIT_MAIN: &str = "00000fffffffffffffffffffffffffffffffffffffffff
 pub const POW_LIMIT_REGTEST: &str =
     "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
+/// Genesis difficulty of the RUNNING network (it used to return the mainnet
+/// value on every network, which disagreed with the other genesis code).
 pub fn genesis_nbits() -> u32 {
-    GENESIS_NBITS
+    crate::consensus::spec::current_network().genesis_nbits()
 }
 
-pub fn pow_limit() -> &'static str {
-    match crate::consensus::spec::current_network() {
+/// The proof-of-work limit of `network`. FATAL (genesis) parameter: it is part
+/// of the genesis commitment.
+pub fn pow_limit_for(network: crate::consensus::spec::Network) -> &'static str {
+    match network {
         crate::consensus::spec::Network::Main => POW_LIMIT_MAIN,
         crate::consensus::spec::Network::Test => POW_LIMIT_MAIN,
         crate::consensus::spec::Network::Regtest => POW_LIMIT_REGTEST,
     }
+}
+
+/// The proof-of-work limit of the running network.
+pub fn pow_limit() -> &'static str {
+    pow_limit_for(crate::consensus::spec::current_network())
 }

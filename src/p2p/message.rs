@@ -8,10 +8,14 @@
 //! lengths use a varint encoding, and hashes are encoded as 32 raw bytes.
 
 use crate::block::Block;
+use crate::consensus::{rules, spec};
 use crate::transaction::Transaction;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+// Hard fork to Ed25519 + key rotation: peers that speak version 1 are refused in the handshake.
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const USER_AGENT: &str = "/xepay:0.1.0/";
 
 pub const MAX_PAYLOAD_LEN: usize = 32 * 1024 * 1024;
@@ -20,6 +24,11 @@ pub const MAX_PAYLOAD_LEN: usize = 32 * 1024 * 1024;
 pub const MAX_INV_ITEMS: usize = 50_000;
 pub const MAX_ADDR_ITEMS: usize = 1_000;
 pub const MAX_HEADERS_ITEMS: usize = 5_000;
+
+/// SECURITY FIX: maximum byte length of any string read from the wire
+/// (user agent, reject command, reject reason). Before, a peer could force a
+/// copy of up to 32 MB per string.
+pub const MAX_WIRE_STRING_LEN: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InvType {
@@ -102,7 +111,9 @@ pub enum Message {
     NotFound(Vec<Inventory>),
     GetHeaders(BlockLocator),
     Headers(Vec<Block>),
-    Block(Block),
+    // Boxed: a block is much larger than every other message, and an unboxed
+    // variant would make every `Message` as large as a block.
+    Block(Box<Block>),
     Tx(Transaction),
     Addr(Vec<NetAddr>),
     GetAddr,
@@ -166,6 +177,9 @@ fn read_varint(input: &mut &[u8]) -> Result<u64, String> {
             }
             let v = u16::from_le_bytes([input[0], input[1]]) as u64;
             *input = &input[2..];
+            if v < 0xfd {
+                return Err("varint: not canonical".into());
+            }
             Ok(v)
         }
         0xfe => {
@@ -174,6 +188,9 @@ fn read_varint(input: &mut &[u8]) -> Result<u64, String> {
             }
             let v = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as u64;
             *input = &input[4..];
+            if v <= 0xffff {
+                return Err("varint: not canonical".into());
+            }
             Ok(v)
         }
         0xff => {
@@ -183,10 +200,34 @@ fn read_varint(input: &mut &[u8]) -> Result<u64, String> {
             let mut b = [0u8; 8];
             b.copy_from_slice(&input[..8]);
             *input = &input[8..];
-            Ok(u64::from_le_bytes(b))
+            let v = u64::from_le_bytes(b);
+            if v <= 0xffff_ffff {
+                return Err("varint: not canonical".into());
+            }
+            Ok(v)
         }
         v => Ok(v as u64),
     }
+}
+
+/// Read an element count and refuse it when it is above `max`. The check is
+/// done on the `u64` BEFORE it is converted to `usize`, so a huge value can
+/// neither wrap on a 32-bit target nor reach an allocation.
+fn read_count(input: &mut &[u8], max: usize, what: &str) -> Result<usize, String> {
+    let n = read_varint(input)?;
+    if n > max as u64 {
+        return Err(format!("{}: too many items ({})", what, n));
+    }
+    Ok(n as usize)
+}
+
+/// A message with a fixed layout must be consumed exactly: bytes after the
+/// last field are refused (an honest peer never sends them).
+fn expect_end(input: &[u8], what: &str) -> Result<(), String> {
+    if !input.is_empty() {
+        return Err(format!("{}: {} unused trailing byte(s)", what, input.len()));
+    }
+    Ok(())
 }
 
 fn write_string(out: &mut Vec<u8>, s: &str) {
@@ -195,7 +236,11 @@ fn write_string(out: &mut Vec<u8>, s: &str) {
 }
 
 fn read_string(input: &mut &[u8]) -> Result<String, String> {
-    let len = read_varint(input)? as usize;
+    let len = read_varint(input)?;
+    if len > MAX_WIRE_STRING_LEN as u64 {
+        return Err(format!("string: too long ({} bytes)", len)); // SECURITY FIX: cap the length
+    }
+    let len = len as usize;
     if input.len() < len {
         return Err("string: not enough bytes".into());
     }
@@ -220,6 +265,163 @@ fn read_netaddr(input: &mut &[u8]) -> Result<NetAddr, String> {
     let port = u16::from_be_bytes([input[24], input[25]]);
     *input = &input[26..];
     Ok(NetAddr { services, ip, port })
+}
+
+// ---------------------------------------------------------------------------
+// Shape check for the JSON messages (`headers`, `block`)
+//
+// `serde_json` builds the whole value as it reads. Counting after
+// `from_slice` therefore comes too late: the memory is already spent. These
+// seeds walk the payload once, build NOTHING (every skipped value is
+// `IgnoredAny`, which allocates nothing) and fail as soon as a limit is
+// crossed. Only a payload that passes is then parsed into `Block`s.
+// The JSON recursion limit of `serde_json` (128) bounds the nesting.
+// ---------------------------------------------------------------------------
+
+/// A JSON array that is skipped, with at most `max` elements.
+struct SkipSeq {
+    max: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for SkipSeq {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SkipSeq {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "an array of at most {} items", self.max)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut n = 0usize;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            n += 1;
+            if n > self.max {
+                return Err(de::Error::custom(format!("more than {} items", self.max)));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `uncles` array: at most `max` elements, each a header-only block.
+struct UnclesShape {
+    max: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for UnclesShape {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UnclesShape {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "an array of at most {} header-only blocks", self.max)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut n = 0usize;
+        while seq
+            .next_element_seed(BlockShape {
+                max_txs: 0,
+                max_uncles: 0,
+            })?
+            .is_some()
+        {
+            n += 1;
+            if n > self.max {
+                return Err(de::Error::custom(format!("more than {} uncles", self.max)));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One block object: at most `max_txs` transactions and `max_uncles` uncles.
+/// Every other field is skipped.
+struct BlockShape {
+    max_txs: usize,
+    max_uncles: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BlockShape {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BlockShape {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "a block object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "transactions" => map.next_value_seed(SkipSeq { max: self.max_txs })?,
+                "uncles" => map.next_value_seed(UnclesShape {
+                    max: self.max_uncles,
+                })?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `headers` array: at most `MAX_HEADERS_ITEMS` header-only blocks.
+struct HeadersShape;
+
+impl<'de> DeserializeSeed<'de> for HeadersShape {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for HeadersShape {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "an array of at most {} headers", MAX_HEADERS_ITEMS)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut n = 0usize;
+        while seq
+            .next_element_seed(BlockShape {
+                max_txs: 0,
+                max_uncles: 0,
+            })?
+            .is_some()
+        {
+            n += 1;
+            if n > MAX_HEADERS_ITEMS {
+                return Err(de::Error::custom(format!(
+                    "more than {} headers",
+                    MAX_HEADERS_ITEMS
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Walk `payload` once with `seed` (nothing is built) and require that nothing
+/// but whitespace follows the value.
+fn check_shape<S>(payload: &[u8], seed: S) -> Result<(), String>
+where
+    S: for<'de> DeserializeSeed<'de, Value = ()>,
+{
+    let mut de = serde_json::Deserializer::from_slice(payload);
+    seed.deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())
 }
 
 impl Message {
@@ -298,6 +500,17 @@ impl Message {
     }
 
     pub fn deserialize(command: &str, payload: &[u8]) -> Result<Self, String> {
+        // Each command has its own size limit (the framing layer applies it
+        // before the payload is buffered; this keeps the decoder safe on its own).
+        let limit = crate::p2p::framing::max_payload_for(command);
+        if payload.len() > limit {
+            return Err(format!(
+                "{}: payload of {} bytes exceeds the limit of {}",
+                command,
+                payload.len(),
+                limit
+            ));
+        }
         let mut input = payload;
         match command {
             "version" => {
@@ -320,6 +533,13 @@ impl Message {
                 }
                 let start_height = u64::from_le_bytes(input[..8].try_into().unwrap());
                 input = &input[8..];
+                // The relay flag is optional (one byte); nothing may follow it.
+                if input.len() > 1 {
+                    return Err(format!(
+                        "version: {} unused trailing byte(s)",
+                        input.len() - 1
+                    ));
+                }
                 let relay = input.first().map(|&b| b != 0).unwrap_or(false);
                 Ok(Message::Version(VersionMessage {
                     protocol_version,
@@ -333,14 +553,11 @@ impl Message {
                     relay,
                 }))
             }
-            "verack" => Ok(Message::Verack),
-            "sendheaders" => Ok(Message::SendHeaders),
+            "verack" => expect_end(input, "verack").map(|_| Message::Verack),
+            "sendheaders" => expect_end(input, "sendheaders").map(|_| Message::SendHeaders),
             "inv" | "getdata" | "notfound" => {
-                let count = read_varint(&mut input)? as usize;
                 // FIX BUG AZ: Enforce a maximum count to prevent OOM panic.
-                if count > MAX_INV_ITEMS {
-                    return Err(format!("inv: too many items ({})", count));
-                }
+                let count = read_count(&mut input, MAX_INV_ITEMS, "inv")?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     if input.len() < 4 + 32 {
@@ -353,6 +570,7 @@ impl Message {
                     input = &input[32..];
                     items.push(Inventory { inv_type, hash });
                 }
+                expect_end(input, command)?;
                 match command {
                     "inv" => Ok(Message::Inv(items)),
                     "getdata" => Ok(Message::GetData(items)),
@@ -366,10 +584,7 @@ impl Message {
                 }
                 let version = u32::from_le_bytes(input[..4].try_into().unwrap());
                 input = &input[4..];
-                let count = read_varint(&mut input)? as usize;
-                if count > MAX_HEADERS_ITEMS {
-                    return Err(format!("getheaders: too many locator hashes ({})", count));
-                }
+                let count = read_count(&mut input, MAX_HEADERS_ITEMS, "getheaders")?;
                 let mut locator_hashes = Vec::with_capacity(count);
                 for _ in 0..count {
                     if input.len() < 32 {
@@ -382,6 +597,7 @@ impl Message {
                     return Err("getheaders: hash_stop missing".into());
                 }
                 let hash_stop = hex::encode(&input[..32]);
+                expect_end(&input[32..], "getheaders")?;
                 Ok(Message::GetHeaders(BlockLocator {
                     version,
                     locator_hashes,
@@ -395,17 +611,36 @@ impl Message {
                 // previous hash of each header matches the hash of the
                 // previous header exactly and the sequential check in the
                 // network layer never fails on a valid header chain.
+                //
+                // The SHAPE is checked first, without building any object: the
+                // number of headers, and that no header carries transactions or
+                // uncles. Only a payload that passes is parsed into blocks, so
+                // nothing large is allocated for a message that is refused.
+                check_shape(payload, HeadersShape).map_err(|e| format!("headers: {}", e))?;
                 let headers: Vec<Block> =
                     serde_json::from_slice(payload).map_err(|e| format!("headers: {}", e))?;
                 if headers.len() > MAX_HEADERS_ITEMS {
                     return Err(format!("headers: too many headers ({})", headers.len()));
                 }
+                // SECURITY FIX: honest nodes always send headers WITHOUT
+                // transactions. A header that carries a body is only a way to
+                // push megabytes through the cheap header path.
+                if headers.iter().any(|h| !h.transactions.is_empty()) {
+                    return Err("headers: header contains transactions".into());
+                }
                 Ok(Message::Headers(headers))
             }
             "block" => {
+                // Shape first (see "headers"): bounded transaction and uncle
+                // counts, and uncles that are header-only.
+                let shape = BlockShape {
+                    max_txs: rules::MAX_TX_PER_BLOCK_CEILING,
+                    max_uncles: spec::UNCLE_REWARD_DIVISOR as usize,
+                };
+                check_shape(payload, shape).map_err(|e| format!("block: {}", e))?;
                 let b: Block =
                     serde_json::from_slice(payload).map_err(|e| format!("block: {}", e))?;
-                Ok(Message::Block(b))
+                Ok(Message::Block(Box::new(b)))
             }
             "tx" => {
                 let tx: Transaction =
@@ -413,22 +648,21 @@ impl Message {
                 Ok(Message::Tx(tx))
             }
             "addr" => {
-                let count = read_varint(&mut input)? as usize;
                 // FIX BUG AZ: Enforce a maximum count to prevent OOM panic.
-                if count > MAX_ADDR_ITEMS {
-                    return Err(format!("addr: too many items ({})", count));
-                }
+                let count = read_count(&mut input, MAX_ADDR_ITEMS, "addr")?;
                 let mut addrs = Vec::with_capacity(count);
                 for _ in 0..count {
                     addrs.push(read_netaddr(&mut input)?);
                 }
+                expect_end(input, "addr")?;
                 Ok(Message::Addr(addrs))
             }
-            "getaddr" => Ok(Message::GetAddr),
+            "getaddr" => expect_end(input, "getaddr").map(|_| Message::GetAddr),
             "ping" => {
                 if input.len() < 8 {
                     return Err("ping: nonce missing".into());
                 }
+                expect_end(&input[8..], "ping")?;
                 Ok(Message::Ping(u64::from_le_bytes(
                     input[..8].try_into().unwrap(),
                 )))
@@ -437,6 +671,7 @@ impl Message {
                 if input.len() < 8 {
                     return Err("pong: nonce missing".into());
                 }
+                expect_end(&input[8..], "pong")?;
                 Ok(Message::Pong(u64::from_le_bytes(
                     input[..8].try_into().unwrap(),
                 )))
@@ -449,6 +684,7 @@ impl Message {
                 let code = input[0];
                 input = &input[1..];
                 let reason = read_string(&mut input)?;
+                expect_end(input, "reject")?;
                 Ok(Message::Reject {
                     command,
                     code,

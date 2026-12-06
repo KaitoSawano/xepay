@@ -44,6 +44,12 @@ pub struct BanMan {
     max_discouraged: usize,
 }
 
+impl Default for BanMan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BanMan {
     pub fn new() -> Self {
         let banlist = load_banlist().unwrap_or_default();
@@ -126,7 +132,8 @@ impl BanMan {
         datadir::ensure_dirs()?;
         let path = banlist_path();
         let json = serde_json::to_string_pretty(&self.banlist).map_err(std::io::Error::other)?;
-        std::fs::write(path, json)
+        // Atomic: a crash during the write must never leave a truncated ban list.
+        datadir::write_atomic(&path, json.as_bytes(), false)
     }
 
     /// Return a list of active bans for the RPC layer.
@@ -161,7 +168,7 @@ fn now_secs() -> u64 {
 fn subnet_matches(subnet: &str, ip: &IpAddr) -> bool {
     let parts: Vec<&str> = subnet.split('/').collect();
     if parts.len() != 2 {
-        return subnet == &ip.to_string();
+        return subnet == ip.to_string();
     }
     let net_ip: IpAddr = match parts[0].parse() {
         Ok(ip) => ip,
@@ -180,7 +187,11 @@ fn subnet_matches(subnet: &str, ip: &IpAddr) -> bool {
             if prefix_len >= 32 {
                 net_bits == addr_bits
             } else {
-                let mask = if prefix_len == 0 { 0 } else { !0u32 << (32 - prefix_len) };
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix_len)
+                };
                 (net_bits & mask) == (addr_bits & mask)
             }
         }
@@ -190,7 +201,11 @@ fn subnet_matches(subnet: &str, ip: &IpAddr) -> bool {
             if prefix_len >= 128 {
                 net_bits == addr_bits
             } else {
-                let mask = if prefix_len == 0 { 0 } else { !0u128 << (128 - prefix_len) };
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    !0u128 << (128 - prefix_len)
+                };
                 (net_bits & mask) == (addr_bits & mask)
             }
         }

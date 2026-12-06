@@ -26,10 +26,10 @@
 //! treated as Active. This keeps old datadirs loadable for inspection,
 //! but a full reindex is required to populate the new fields.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rusty_leveldb::{LdbIterator, Options, DB as LevelDB};
+use rusty_leveldb::{LdbIterator, Options, WriteBatch, DB as LevelDB};
 
 /// Validation status of a block in the block tree.
 ///
@@ -70,16 +70,32 @@ pub struct BlockIndexEntry {
     pub status: BlockStatus,
 }
 
+/// True when a LevelDB error message says that the database is currently
+/// locked by another opener (another process, or another thread that has
+/// the same directory open). Such an error is transient and must never be
+/// treated as corruption.
+pub fn is_lock_error(msg: &str) -> bool {
+    msg.contains("LockError")
+        || msg.contains("temporarily unavailable")
+        || msg.contains("already held")
+}
+
 pub struct BlockIndex {
     db: Mutex<LevelDB>,
+    path: PathBuf,
 }
 
 impl BlockIndex {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let mut opt = Options::default();
-        opt.create_if_missing = true;
+        let opt = Options {
+            create_if_missing: true,
+            ..Options::default()
+        };
         let db = LevelDB::open(path, opt).map_err(|e| format!("{:?}", e))?;
-        Ok(BlockIndex { db: Mutex::new(db) })
+        Ok(BlockIndex {
+            db: Mutex::new(db),
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn contains(&self, hash: &str) -> bool {
@@ -101,6 +117,7 @@ impl BlockIndex {
     /// Insert a new entry. If an entry with the same hash already exists,
     /// it is left untouched. Call `update_status` to change the status of
     /// an existing entry.
+    #[allow(clippy::too_many_arguments)] // one argument per stored index field
     pub fn insert(
         &self,
         hash: &str,
@@ -115,9 +132,22 @@ impl BlockIndex {
         if db.get(hash.as_bytes()).is_some() {
             return Ok(());
         }
-        let value = encode_entry(file_number, offset, height, previous_hash, chainwork, status)?;
-        db.put(hash.as_bytes(), &value)
-            .map_err(|e| format!("{:?}", e))?;
+        let value = encode_entry(
+            file_number,
+            offset,
+            height,
+            previous_hash,
+            chainwork,
+            status,
+        )?;
+        // One synced write, followed by an fsync of the LevelDB log, so that
+        // the entry survives a power loss (the block data itself has already
+        // been synced by the block store before this point).
+        let mut batch = WriteBatch::new();
+        batch.put(hash.as_bytes(), &value);
+        db.write(batch, true).map_err(|e| format!("{:?}", e))?;
+        drop(db);
+        crate::datadir::sync_leveldb_dir(&self.path);
         Ok(())
     }
 
@@ -141,8 +171,11 @@ impl BlockIndex {
             entry.chainwork,
             entry.status,
         )?;
-        db.put(hash.as_bytes(), &new_value)
-            .map_err(|e| format!("{:?}", e))?;
+        let mut batch = WriteBatch::new();
+        batch.put(hash.as_bytes(), &new_value);
+        db.write(batch, true).map_err(|e| format!("{:?}", e))?;
+        drop(db);
+        crate::datadir::sync_leveldb_dir(&self.path);
         Ok(())
     }
 
@@ -196,8 +229,8 @@ fn encode_entry(
     value.extend_from_slice(&file_number.to_le_bytes());
     value.extend_from_slice(&offset.to_le_bytes());
     value.extend_from_slice(&height.to_le_bytes());
-    let prev_bytes = hex::decode(previous_hash)
-        .map_err(|e| format!("invalid previous_hash hex: {}", e))?;
+    let prev_bytes =
+        hex::decode(previous_hash).map_err(|e| format!("invalid previous_hash hex: {}", e))?;
     if prev_bytes.len() != 32 {
         return Err("previous_hash must be 32 bytes".into());
     }
@@ -212,12 +245,10 @@ fn decode_entry(hash: &str, value: &[u8]) -> Result<BlockIndexEntry, String> {
         // Legacy layout: file_number, offset, height only.
         let file_number = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
         let offset = u64::from_le_bytes([
-            value[4], value[5], value[6], value[7],
-            value[8], value[9], value[10], value[11],
+            value[4], value[5], value[6], value[7], value[8], value[9], value[10], value[11],
         ]);
         let height = u64::from_le_bytes([
-            value[12], value[13], value[14], value[15],
-            value[16], value[17], value[18], value[19],
+            value[12], value[13], value[14], value[15], value[16], value[17], value[18], value[19],
         ]);
         return Ok(BlockIndexEntry {
             hash: hash.to_string(),
@@ -239,12 +270,10 @@ fn decode_entry(hash: &str, value: &[u8]) -> Result<BlockIndexEntry, String> {
 
     let file_number = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
     let offset = u64::from_le_bytes([
-        value[4], value[5], value[6], value[7],
-        value[8], value[9], value[10], value[11],
+        value[4], value[5], value[6], value[7], value[8], value[9], value[10], value[11],
     ]);
     let height = u64::from_le_bytes([
-        value[12], value[13], value[14], value[15],
-        value[16], value[17], value[18], value[19],
+        value[12], value[13], value[14], value[15], value[16], value[17], value[18], value[19],
     ]);
     let previous_hash = hex::encode(&value[20..52]);
     let mut cw_bytes = [0u8; 16];

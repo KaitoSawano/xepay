@@ -9,6 +9,44 @@ use std::io::{self, Read, Write};
 use xepay_crypto::sha3_256_hex;
 
 pub const COMMAND_LEN: usize = 12;
+
+/// Largest payload accepted for `command`. The frame length is checked against
+/// this as soon as the 24 byte header is in, BEFORE the payload is buffered, so
+/// a peer cannot make the node hold tens of megabytes for a message that can
+/// never be that large (a `ping` is 8 bytes). Only `block` may use the full
+/// `MAX_PAYLOAD_LEN`. Unknown commands get a small allowance: they are ignored
+/// anyway.
+pub fn max_payload_for(command: &str) -> usize {
+    use crate::p2p::message::{MAX_ADDR_ITEMS, MAX_HEADERS_ITEMS, MAX_INV_ITEMS};
+    match command {
+        "verack" | "getaddr" | "sendheaders" => 0,
+        "ping" | "pong" => 8,
+        // 4 + 8 + 8 + 2 * 26 + 8 + (9 + 1024) + 8 + 1, rounded up.
+        "version" | "reject" => 4 * 1024,
+        // varint (up to 9) + one 36 byte entry per item.
+        "inv" | "getdata" | "notfound" => 9 + MAX_INV_ITEMS * 36,
+        // version 4 + varint 9 + locator hashes + hash_stop 32.
+        "getheaders" => 4 + 9 + MAX_HEADERS_ITEMS * 32 + 32,
+        // varint 9 + one 26 byte address per item.
+        "addr" => 9 + MAX_ADDR_ITEMS * 26,
+        // JSON: a transaction is a few KiB (the note alone is at most 4 KiB).
+        "tx" => 256 * 1024,
+        // JSON headers without a body: well below 4 KiB each.
+        "headers" => MAX_HEADERS_ITEMS * 4 * 1024,
+        "block" => MAX_PAYLOAD_LEN,
+        _ => 64 * 1024,
+    }
+}
+
+/// The command name of a frame header (the bytes are not trusted).
+pub fn command_of_header(header: &[u8]) -> String {
+    if header.len() < HEADER_LEN {
+        return String::new();
+    }
+    let bytes = &header[4..4 + COMMAND_LEN];
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(COMMAND_LEN);
+    String::from_utf8_lossy(&bytes[..end]).to_string()
+}
 pub const HEADER_LEN: usize = 4 + COMMAND_LEN + 4 + 4;
 pub const MAX_PAYLOAD_LEN: usize = 32 * 1024 * 1024;
 
@@ -55,6 +93,16 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<(String, Vec<u8>)> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("payload too large: {} bytes", length),
+        ));
+    }
+    // The limit of THIS command, checked before a single payload byte is read.
+    if length > max_payload_for(&command) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "payload of {} bytes is too large for the command '{}'",
+                length, command
+            ),
         ));
     }
 

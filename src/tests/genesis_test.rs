@@ -9,7 +9,7 @@ use xepay::consensus;
 
 fn cached_genesis() -> &'static Block {
     static GENESIS: OnceLock<Block> = OnceLock::new();
-    GENESIS.get_or_init(|| Block::genesis())
+    GENESIS.get_or_init(Block::genesis)
 }
 
 #[test]

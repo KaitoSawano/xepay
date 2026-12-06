@@ -2,8 +2,6 @@
 // Distributed under the Apache License, see the accompanying
 // file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
 
-//! Blockchain state and consensus-related operations.
-
 use std::collections::BTreeMap;
 
 use crate::block::Block;
@@ -76,19 +74,17 @@ pub enum SoftForkState {
     Failed,
 }
 
-pub const SOFT_FORK_DEPLOYMENTS: &[(&str, SoftForkDeployment)] = &[
-    (
-        "disable_legacy_addresses",
-        SoftForkDeployment {
-            bit: 0,
-            start_time: NEVER_ACTIVE,
-            timeout: NO_TIMEOUT,
-            min_activation_height: 0,
-            period: 2016,
-            threshold: 1916,
-        },
-    ),
-];
+pub const SOFT_FORK_DEPLOYMENTS: &[(&str, SoftForkDeployment)] = &[(
+    "disable_legacy_addresses",
+    SoftForkDeployment {
+        bit: 0,
+        start_time: NEVER_ACTIVE,
+        timeout: NO_TIMEOUT,
+        min_activation_height: 0,
+        period: 2016,
+        threshold: 1916,
+    },
+)];
 
 pub fn get_softfork_deployment(name: &str) -> Option<&'static SoftForkDeployment> {
     SOFT_FORK_DEPLOYMENTS
@@ -97,13 +93,22 @@ pub fn get_softfork_deployment(name: &str) -> Option<&'static SoftForkDeployment
         .map(|(_, d)| d)
 }
 
+/// Block timestamp (milliseconds, `u128`) as whole seconds in an `i64`.
+/// The conversion is checked: a value that does not fit saturates instead of
+/// wrapping to a negative number. Timestamps of accepted blocks are bounded by
+/// the future-time rule, so saturation can only be reached by input that is
+/// refused anyway.
+pub fn timestamp_secs(ms: u128) -> i64 {
+    i64::try_from(ms / 1000).unwrap_or(i64::MAX)
+}
+
 pub fn median_time_past(chain: &Blockchain) -> i64 {
     let mut timestamps: Vec<i64> = chain
         .chain
         .iter()
         .rev()
         .take(11)
-        .map(|b| (b.timestamp / 1000) as i64)
+        .map(|b| timestamp_secs(b.timestamp))
         .collect();
     if timestamps.is_empty() {
         return 0;
@@ -176,42 +181,190 @@ pub const MIN_RELAY_FEE_PER_BYTE: u64 = 1;
 /// floor of the suggested fee; under congestion the suggestion rises above
 /// it, like a classic fee market.
 pub const DEFAULT_FEE_ALD: u64 = 1_000_000;
-/// Typical size of a signed transfer (ML-DSA-65 key + signature + fields).
-pub const TYPICAL_TX_SIZE_BYTES: u64 = 5_400;
+/// Typical size of a signed transfer (Ed25519 key + signature + next auth hash + fields).
+pub const TYPICAL_TX_SIZE_BYTES: u64 = 300;
 /// The mempool holds a backlog of up to 20 blocks worth of transactions.
 /// Beyond that a new transaction has to outbid the cheapest one.
 pub const MEMPOOL_MAX_TXS: usize = rules::MAX_TX_PER_BLOCK * 20;
 pub const MEMPOOL_EXPIRY_SECS: u64 = 336 * 3600;
 pub const RBF_MIN_FEE_BUMP_PERCENT: u64 = 10;
+/// SECURITY FIX (mempool flooding): the most unconfirmed transactions one
+/// sender may keep in the mempool at the same time. Without a cap a single
+/// account could chain an unlimited number of transactions and fill the
+/// mempool of every peer with them.
+pub const MAX_PENDING_TXS_PER_SENDER: usize = 25;
 
+/// Hard-coded checkpoints (height -> block hash), one list per network.
+///
+/// What they do:
+/// * a block (or header) at a checkpoint height with a different hash is
+///   rejected (`rule_block_checkpoint`, header validation);
+/// * the chain can never be reorganized below the highest checkpoint that
+///   is already part of the active chain (`reorg_allowed`);
+/// * peers cannot feed a node a fake long history that conflicts with them.
+///
+/// How to add one: on a synced node run `xepay getcheckpoint` and paste the
+/// printed line into the list of the right network. Use a block that is deep
+/// enough (hundreds of blocks) that it can never be reorganized.
 pub mod checkpoint {
+    use crate::consensus::spec::{self, Network};
+
+    /// One trusted (height, hash) pair.
     pub struct Checkpoint {
         pub height: u64,
         pub hash: &'static str,
     }
 
-    pub const CHECKPOINTS: &[Checkpoint] = &[Checkpoint {
-        height: 0,
-        hash: "0000000000000000000000000000000000000000000000000000000000000000",
-    }];
+    /// Mainnet checkpoints (the genesis block is verified separately).
+    pub const MAIN_CHECKPOINTS: &[Checkpoint] = &[];
+    /// Testnet checkpoints.
+    pub const TEST_CHECKPOINTS: &[Checkpoint] = &[];
+    /// Regtest checkpoints (none: regtest chains are disposable).
+    pub const REGTEST_CHECKPOINTS: &[Checkpoint] = &[];
 
+    /// Checkpoints of the running network.
+    pub fn list() -> &'static [Checkpoint] {
+        match spec::current_network() {
+            Network::Main => MAIN_CHECKPOINTS,
+            Network::Test => TEST_CHECKPOINTS,
+            Network::Regtest => REGTEST_CHECKPOINTS,
+        }
+    }
+
+    /// Hash expected at `height`, if a checkpoint exists there.
     pub fn find(height: u64) -> Option<&'static str> {
-        CHECKPOINTS.iter().find(|c| c.height == height).map(|c| c.hash)
+        list().iter().find(|c| c.height == height).map(|c| c.hash)
     }
 
+    /// True when a checkpoint exists at `height`.
     pub fn is_checkpoint(height: u64) -> bool {
-        CHECKPOINTS.iter().any(|c| c.height == height)
+        list().iter().any(|c| c.height == height)
     }
 
+    /// Height of the highest checkpoint (0 when there is none).
     pub fn highest() -> u64 {
-        CHECKPOINTS.iter().map(|c| c.height).max().unwrap_or(0)
+        list().iter().map(|c| c.height).max().unwrap_or(0)
     }
 
-    pub fn verify(height: u64, hash: &str) -> bool {
-        match find(height) {
-            Some(expected) => expected == hash,
+    /// False when a checkpoint at `height` in `list` expects a different hash.
+    pub fn verify_in(list: &[Checkpoint], height: u64, hash: &str) -> bool {
+        match list.iter().find(|c| c.height == height) {
+            Some(c) => c.hash.eq_ignore_ascii_case(hash),
             None => true,
         }
+    }
+
+    /// False when a checkpoint of this network expects a different hash.
+    pub fn verify(height: u64, hash: &str) -> bool {
+        verify_in(list(), height, hash)
+    }
+
+    /// Highest checkpoint height in `list` at or below `tip_height`
+    /// (0 when none): blocks up to there are final.
+    pub fn locked_height_in(list: &[Checkpoint], tip_height: u64) -> u64 {
+        list.iter()
+            .map(|c| c.height)
+            .filter(|h| *h <= tip_height)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Same as `locked_height_in` for the checkpoints of this network.
+    pub fn locked_height(tip_height: u64) -> u64 {
+        locked_height_in(list(), tip_height)
+    }
+
+    /// A reorganization that keeps blocks up to `fork_point` (the common
+    /// ancestor) is allowed only if it does not replace a checkpointed block.
+    pub fn reorg_allowed_in(list: &[Checkpoint], fork_point: u64, tip_height: u64) -> bool {
+        fork_point >= locked_height_in(list, tip_height)
+    }
+
+    /// Same as `reorg_allowed_in` for the checkpoints of this network.
+    pub fn reorg_allowed(fork_point: u64, tip_height: u64) -> bool {
+        reorg_allowed_in(list(), fork_point, tip_height)
+    }
+
+    /// Hash of the genesis block of the running network (checkpoint 0).
+    pub fn genesis_hash() -> &'static str {
+        use crate::consensus::genesis;
+        match spec::current_network() {
+            Network::Main => genesis::EXPECTED_GENESIS_HASH,
+            Network::Test => genesis::TESTNET_EXPECTED_GENESIS_HASH,
+            Network::Regtest => genesis::REGTEST_EXPECTED_GENESIS_HASH,
+        }
+    }
+
+    /// Reject a malformed table: heights must start above 0 and strictly
+    /// increase, hashes must be 64 lowercase hex characters. A typo in a
+    /// checkpoint would otherwise silently lock a node out of the real chain.
+    pub fn validate_table(list: &[Checkpoint]) -> Result<(), String> {
+        let mut previous: Option<u64> = None;
+        for c in list {
+            if c.height == 0 {
+                return Err("checkpoint height 0 is the genesis block (implicit)".to_string());
+            }
+            if let Some(p) = previous {
+                if c.height <= p {
+                    return Err(format!(
+                        "checkpoint {} is not above the previous one",
+                        c.height
+                    ));
+                }
+            }
+            let ok = c.hash.len() == 64
+                && c.hash
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !ok {
+                return Err(format!("checkpoint {} has a malformed hash", c.height));
+            }
+            previous = Some(c.height);
+        }
+        Ok(())
+    }
+
+    /// Check every shipped table. Called at node start.
+    pub fn self_check() -> Result<(), String> {
+        validate_table(MAIN_CHECKPOINTS)?;
+        validate_table(TEST_CHECKPOINTS)?;
+        validate_table(REGTEST_CHECKPOINTS)
+    }
+
+    /// Verify a loaded chain against the genesis hash and every checkpoint
+    /// that is already inside it. A mismatch means the data directory was
+    /// tampered with or belongs to a different fork.
+    pub fn verify_chain(blocks: &[crate::block::Block]) -> Result<(), String> {
+        verify_chain_in(list(), genesis_hash(), blocks)
+    }
+
+    /// Same as `verify_chain` with an explicit table and genesis hash. It never
+    /// panics: a missing block (the chain is shorter than a checkpoint height)
+    /// is not an error, a different hash is reported as `Err`.
+    pub fn verify_chain_in(
+        list: &[Checkpoint],
+        genesis_hash: &str,
+        blocks: &[crate::block::Block],
+    ) -> Result<(), String> {
+        if let Some(g) = blocks.first() {
+            if !genesis_hash.eq_ignore_ascii_case(&g.hash) {
+                return Err(format!(
+                    "genesis block {} does not match the network genesis {}",
+                    g.hash, genesis_hash
+                ));
+            }
+        }
+        for c in list {
+            if let Some(b) = blocks.get(c.height as usize) {
+                if b.index != c.height || !c.hash.eq_ignore_ascii_case(&b.hash) {
+                    return Err(format!(
+                        "block at height {} is {} but the checkpoint requires {}",
+                        c.height, b.hash, c.hash
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -264,8 +417,6 @@ pub use spec::decimals;
 pub use spec::difficulty_adjust_interval;
 pub use spec::hash_algo;
 pub use spec::initial_reward;
-pub use spec::initial_reward_xepc;
-pub use spec::max_eras;
 pub use spec::max_supply;
 pub use spec::max_supply_xepc;
 pub use spec::miner_confirmation_window;
@@ -280,9 +431,9 @@ pub use spec::symbol;
 pub use spec::version;
 
 pub use spec::ald_per_xepc;
+pub use spec::ALD_PER_XEPC;
 pub use spec::UNIT_NAME;
 pub use spec::UNIT_SYMBOL;
-pub use spec::ALD_PER_XEPC;
 
 pub fn max_tx_per_block() -> usize {
     rules::MAX_TX_PER_BLOCK
@@ -296,6 +447,44 @@ pub fn genesis_nbits() -> u32 {
     spec::current_network().genesis_nbits()
 }
 
+/// Why `Blockchain::prune_mempool_with_reasons` dropped a mempool entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneReason {
+    /// The transaction is in the block that was just connected.
+    AlreadyConfirmed,
+    /// Its nonce is below the account nonce: it was mined in an earlier block,
+    /// or another transaction with the same nonce was mined.
+    NonceAlreadyUsed,
+    /// A lower nonce of the sender is missing, so it can not be mined.
+    NonceGap,
+    /// The sender can not pay for it together with its earlier pending entries.
+    InsufficientBalance,
+    /// The nonce space of the sender is used up.
+    NonceExhausted,
+    /// An earlier entry of the same sender was dropped, so this one can not be
+    /// mined either (it needs that entry first).
+    FollowsDroppedTx,
+    /// The key it presents is not the key the sender's account expects at this
+    /// nonce (a block rotated the key to another one, so the pending chain of
+    /// keys built on the old key can never be mined).
+    AuthHashMismatch,
+}
+
+impl PruneReason {
+    /// The word used in the log line `Removed txid=... reason=...`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PruneReason::AlreadyConfirmed => "already_confirmed",
+            PruneReason::NonceAlreadyUsed => "nonce_already_used",
+            PruneReason::NonceGap => "nonce_gap",
+            PruneReason::InsufficientBalance => "insufficient_balance",
+            PruneReason::NonceExhausted => "nonce_exhausted",
+            PruneReason::FollowsDroppedTx => "follows_dropped_tx",
+            PruneReason::AuthHashMismatch => "auth_hash_mismatch",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Blockchain {
     pub chain: Vec<Block>,
@@ -306,6 +495,12 @@ pub struct Blockchain {
     pub mempool_timestamps: std::collections::HashMap<String, u64>,
     pub addresses: Vec<String>,
     pub state: StateDB,
+    /// Set when the chain, the state database and the block index may no
+    /// longer agree (a failed reorganization that could not be undone). A
+    /// faulted chain refuses every block and transaction; the node stops and
+    /// repairs itself from the block store and the reorganization journal
+    /// at the next start.
+    pub fault: Option<String>,
 }
 
 impl Blockchain {
@@ -326,6 +521,7 @@ impl Blockchain {
                         immature_rewards: BTreeMap::new(),
                         code: Vec::new(),
                         storage: BTreeMap::new(),
+                        auth_hash: Vec::new(),
                     },
                 )
                 .expect("failed to init genesis account");
@@ -340,6 +536,20 @@ impl Blockchain {
             mempool_timestamps: std::collections::HashMap::new(),
             addresses: vec!["GENESIS".to_string()],
             state,
+            fault: None,
+        }
+    }
+
+    /// Why this chain is halted, if it is (see the `fault` field).
+    pub fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
+    }
+
+    /// Halt the chain: from now on blocks and transactions are refused. The
+    /// first reason is kept.
+    pub fn raise_fault(&mut self, reason: &str) {
+        if self.fault.is_none() {
+            self.fault = Some(reason.to_string());
         }
     }
 
@@ -354,18 +564,27 @@ impl Blockchain {
         }
     }
 
+    /// Total coins created so far. Only the subsidy is new money; the fees inside
+    /// `reward` are moved from the senders to the miner and were already counted.
     pub fn circulating_supply(&self) -> u64 {
-        self.chain.iter().fold(0u64, |acc, b| acc.saturating_add(b.reward))
+        // Sum the subsidy (not `reward`, which also contains the fees) of every block.
+        // The saturation is deliberate and safe: the sum can only reach the
+        // limit of u64 if the subsidies were wrong, and then the result is far
+        // above MAX_SUPPLY, so every supply check rejects instead of seeing a
+        // value that is too small. (The real total is below 7.8e16 ALD.)
+        self.chain
+            .iter()
+            .fold(0u64, |acc, b| acc.saturating_add(b.subsidy))
     }
 
     pub fn calculate_reward(height: u64) -> u64 {
-        // Compare in u64 BEFORE narrowing: `as u32` would wrap for huge
-        // heights and make a far-future era look like era 0.
-        let era_u64 = height / spec::SUBSIDY_HALVING_INTERVAL;
-        if era_u64 >= spec::MAX_ERAS as u64 {
-            return 0;
-        }
-        let era = era_u64 as u32;
+        // The era length is a RULE parameter: it comes from the rule set that is
+        // active at `height`, never from the genesis block. The era stays a u64
+        // (no narrowing), so a far-future height can never look like era 0.
+        // There is no era limit: the reward reaches 0 by itself (see below).
+        // The era counts reductions segment by segment, so changing the era
+        // length later never re-measures the past.
+        let era = crate::consensus::rules::reward_reductions_at(height);
 
         let mut reward = spec::INITIAL_REWARD;
 
@@ -383,13 +602,16 @@ impl Blockchain {
     }
 
     pub fn current_era(&self) -> u64 {
-        self.height() / spec::SUBSIDY_HALVING_INTERVAL
+        crate::consensus::rules::reward_reductions_at(self.height())
     }
 
     pub fn blocks_until_halving(&self) -> u64 {
-        let next = (self.current_era() + 1)
-            .checked_mul(spec::SUBSIDY_HALVING_INTERVAL)
-            .unwrap_or(u64::MAX);
+        let (start, interval) = crate::consensus::rules::reward_segment_in(
+            crate::consensus::rules::rule_schedule(),
+            self.height(),
+        );
+        let done = self.height().saturating_sub(start) / interval;
+        let next = start.saturating_add(done.saturating_add(1).saturating_mul(interval));
         next.saturating_sub(self.height())
     }
 
@@ -421,7 +643,10 @@ impl Blockchain {
         let base = self.state.nonce_of(addr);
         let mut next = base;
         loop {
-            let has = self.mempool.iter().any(|tx| tx.from == addr && tx.nonce == next);
+            let has = self
+                .mempool
+                .iter()
+                .any(|tx| tx.from == addr && tx.nonce == next);
             if !has {
                 return next;
             }
@@ -430,6 +655,47 @@ impl Blockchain {
                 None => return next,
             }
         }
+    }
+
+    /// The auth hash a NEW transaction of `addr` with nonce `upto_nonce` must
+    /// present: the on-chain auth hash, advanced through the sender's pending
+    /// mempool transactions with lower nonces (each one announces the key of
+    /// the next). `None` when the address cannot be decoded.
+    pub fn pending_auth_hash_of(&self, addr: &str, upto_nonce: u64) -> Option<Vec<u8>> {
+        let mut auth = self.state.auth_hash_of(addr)?; // on-chain expectation
+        let mut nonce = self.nonce_of(addr); // first nonce that is not mined yet
+        while nonce < upto_nonce {
+            match self
+                .mempool
+                .iter()
+                .find(|t| t.from == addr && t.nonce == nonce)
+            {
+                Some(t) => {
+                    auth = t.next_auth_hash.clone(); // that transaction rotates the key
+                    nonce = nonce.checked_add(1)?;
+                }
+                None => break, // gap: the nonce rule rejects such a transaction anyway
+            }
+        }
+        Some(auth)
+    }
+
+    /// Total amount + fee (in ald) that the mempool already commits for
+    /// `addr`. It is summed in u128 so that no mix of values can wrap.
+    pub fn pending_spend_of(&self, addr: &str) -> u128 {
+        self.mempool
+            .iter()
+            .filter(|t| t.from == addr) // only transactions sent by this account
+            .map(|t| t.amount as u128 + t.fee as u128) // what each one will take out of the balance
+            .sum()
+    }
+
+    /// Mature balance of `addr` at `height` minus what its pending
+    /// transactions already commit: the amount it can still spend.
+    pub fn spendable_balance_at(&self, addr: &str, height: u64) -> u64 {
+        let mature = self.mature_balance_at(addr, height) as u128; // confirmed and matured coins
+        let pending = self.pending_spend_of(addr); // coins already promised in the mempool
+        mature.saturating_sub(pending).min(u64::MAX as u128) as u64 // never below zero, always fits u64
     }
 
     /// Return true if the given txid is already included in any block of
@@ -470,13 +736,14 @@ impl Blockchain {
             ));
         }
 
-        self.state.apply_transaction(
+        self.state.apply_transaction_with_auth(
             &tx.from,
             &tx.to,
             tx.amount,
             tx.fee,
             tx.nonce,
             self.height(),
+            &tx.next_auth_hash, // auto key-rotation: the sender's next key
         )?;
 
         Ok(())
@@ -489,17 +756,23 @@ impl Blockchain {
         if !self.addresses.contains(&tx.to) {
             self.addresses.push(tx.to.clone());
         }
-        self.state.apply_transaction(
+        self.state.apply_transaction_with_auth(
             &tx.from,
             &tx.to,
             tx.amount,
             tx.fee,
             tx.nonce,
             self.height(),
+            &tx.next_auth_hash, // auto key-rotation: the sender's next key
         )
     }
 
-    pub fn credit_reward(&mut self, miner: &str, reward: u64, block_height: u64) -> Result<(), String> {
+    pub fn credit_reward(
+        &mut self,
+        miner: &str,
+        reward: u64,
+        block_height: u64,
+    ) -> Result<(), String> {
         if !self.addresses.contains(&miner.to_string()) {
             self.addresses.push(miner.to_string());
         }
@@ -511,12 +784,20 @@ impl Blockchain {
     }
 
     pub fn tx_size_bytes(tx: &Transaction) -> usize {
-        let base = 32 + tx.from.len() + tx.to.len() + 8 + 8 + 8 + tx.public_key.len() + tx.signature.len();
+        let base = 32
+            + tx.from.len()
+            + tx.to.len()
+            + 8
+            + 8
+            + 8
+            + tx.public_key.len()
+            + tx.signature.len()
+            + tx.next_auth_hash.len();
         base + tx.note.len()
     }
 
     pub fn mempool_size_bytes(&self) -> usize {
-        self.mempool.iter().map(|tx| Self::tx_size_bytes(tx)).sum()
+        self.mempool.iter().map(Self::tx_size_bytes).sum()
     }
 
     pub fn fee_rate(tx: &Transaction) -> u64 {
@@ -551,7 +832,7 @@ impl Blockchain {
     /// in a block, plus a 10% margin to outbid it. This is what makes
     /// fees rise when the mempool fills up.
     pub fn next_block_fee_rate(&self) -> u64 {
-        let cap = rules::MAX_TX_PER_BLOCK;
+        let cap = rules::max_tx_per_block_at(self.height().saturating_add(1));
         if self.mempool.len() < cap {
             return 0;
         }
@@ -576,47 +857,95 @@ impl Blockchain {
     /// ones after it), and never one of the newcomer's own sender.
     fn make_room_for(&mut self, tx: &Transaction, tx_size: usize) -> bool {
         let new_rate = Self::fee_rate(tx);
-        let mut guard = self.mempool.len() + 1;
-        while (self.mempool.len() >= MEMPOOL_MAX_TXS
-            || self.mempool_size_bytes() + tx_size > MAX_MEMPOOL_SIZE_BYTES)
-            && guard > 0
-        {
+        // Plan first, change nothing: the mempool is only touched when the
+        // WHOLE plan is possible. (It used to evict one victim at a time and
+        // could drop several valid transactions before finding out that the
+        // next victim pays more than the newcomer, and then reject the
+        // newcomer anyway.)
+        let mut plan = match Self::plan_eviction(
+            &self.mempool,
+            tx,
+            tx_size,
+            MEMPOOL_MAX_TXS,
+            MAX_MEMPOOL_SIZE_BYTES,
+        ) {
+            Some(p) => p,
+            None => return false, // the mempool is exactly as it was
+        };
+        // Remove from the highest index down so the remaining indexes stay valid.
+        plan.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in plan {
+            let removed = self.mempool.remove(idx);
+            self.mempool_timestamps.remove(&removed.txid);
+            println!(
+                "[mempool] Evicted tx {} (fee rate {}) for a higher-paying tx ({})",
+                removed.txid,
+                Self::fee_rate(&removed),
+                new_rate
+            );
+        }
+        true
+    }
+
+    /// Decide which entries of `mempool` must go to admit `tx`, WITHOUT
+    /// changing anything. Returns the indexes to remove (in eviction order),
+    /// or `None` when `tx` cannot be admitted: the caller then leaves the
+    /// mempool untouched.
+    ///
+    /// The victim of each step is the cheapest fee rate among the LAST
+    /// transaction of every other sender (evicting an earlier nonce would
+    /// invalidate the ones after it, and the newcomer's own sender is never
+    /// evicted). After a victim is chosen, the previous nonce of that sender
+    /// becomes its new last transaction. Every victim must be beaten by the
+    /// newcomer by at least the RBF bump, otherwise the whole plan fails.
+    pub fn plan_eviction(
+        mempool: &[Transaction],
+        tx: &Transaction,
+        tx_size: usize,
+        max_txs: usize,
+        max_bytes: usize,
+    ) -> Option<Vec<usize>> {
+        let new_rate = Self::fee_rate(tx);
+        let mut len = mempool.len();
+        let mut bytes: usize = mempool.iter().map(Self::tx_size_bytes).sum();
+        let mut gone: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut plan: Vec<usize> = Vec::new();
+        let mut guard = mempool.len() + 1;
+        while (len >= max_txs || bytes.saturating_add(tx_size) > max_bytes) && guard > 0 {
             guard -= 1;
             let victim = {
                 let mut tail: std::collections::HashMap<&str, usize> =
                     std::collections::HashMap::new();
-                for (i, t) in self.mempool.iter().enumerate() {
-                    if t.from == tx.from {
+                for (i, t) in mempool.iter().enumerate() {
+                    if gone.contains(&i) || t.from == tx.from {
                         continue;
                     }
                     match tail.get(t.from.as_str()) {
-                        Some(&j) if self.mempool[j].nonce >= t.nonce => {}
+                        Some(&j) if mempool[j].nonce >= t.nonce => {}
                         _ => {
                             tail.insert(t.from.as_str(), i);
                         }
                     }
                 }
                 tail.values()
-                    .map(|&i| (i, Self::fee_rate(&self.mempool[i])))
+                    .map(|&i| (i, Self::fee_rate(&mempool[i])))
                     .min_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
             };
-            let (idx, rate) = match victim {
-                Some(v) => v,
-                None => return false,
-            };
+            let (idx, rate) = victim?;
             let bump = (rate.saturating_mul(RBF_MIN_FEE_BUMP_PERCENT) / 100).max(1);
             if new_rate < rate.saturating_add(bump) {
-                return false;
+                return None;
             }
-            let removed = self.mempool.remove(idx);
-            self.mempool_timestamps.remove(&removed.txid);
-            println!(
-                "[mempool] Evicted tx {} (fee rate {}) for a higher-paying tx ({})",
-                removed.txid, rate, new_rate
-            );
+            gone.insert(idx);
+            plan.push(idx);
+            len -= 1;
+            bytes = bytes.saturating_sub(Self::tx_size_bytes(&mempool[idx]));
         }
-        self.mempool.len() < MEMPOOL_MAX_TXS
-            && self.mempool_size_bytes() + tx_size <= MAX_MEMPOOL_SIZE_BYTES
+        if len < max_txs && bytes.saturating_add(tx_size) <= max_bytes {
+            Some(plan)
+        } else {
+            None
+        }
     }
 
     pub fn evict_lowest_fee_transactions(&mut self, needed_space: usize) {
@@ -667,36 +996,256 @@ impl Blockchain {
         }
     }
 
+    /// SECURITY FIX: re-check the whole mempool after the tip changed.
+    ///
+    /// A new block consumes nonces and balances. Every pending transaction
+    /// that was mined, whose nonce is now used, or that the sender can no
+    /// longer afford together with its earlier pending transactions can
+    /// never be mined any more, so it is dropped. Valid transactions of every
+    /// sender (also of other users) stay. Without this step the unusable
+    /// entries stayed in the mempool for days and were relayed to peers.
+    pub fn prune_mempool_after_block(&mut self) {
+        let removed = self.prune_mempool_with_reasons();
+        if removed.is_empty() {
+            return;
+        }
+        // One line per entry with its id and the real reason (an entry that was
+        // MINED is not "unusable"; it used to be counted as such). The number of
+        // lines is bounded so a large cleanup does not flood the log.
+        const MAX_LOGGED: usize = 20;
+        for (txid, reason) in removed.iter().take(MAX_LOGGED) {
+            println!("[mempool] Removed txid={} reason={}", txid, reason.as_str());
+        }
+        if removed.len() > MAX_LOGGED {
+            println!("[mempool] ... and {} more", removed.len() - MAX_LOGGED);
+        }
+        let confirmed = removed
+            .iter()
+            .filter(|(_, r)| *r == PruneReason::AlreadyConfirmed)
+            .count();
+        println!(
+            "[mempool] Removed {} transaction(s) after a new block ({} confirmed in it, {} no longer usable)",
+            removed.len(),
+            confirmed,
+            removed.len() - confirmed
+        );
+    }
+
+    /// The cleanup behind `prune_mempool_after_block`: drops what the new tip
+    /// made unusable and returns `(txid, reason)` for every dropped entry, in
+    /// the order sender, nonce. The decision about which entries stay is the
+    /// same as before; only the reasons are new.
+    pub fn prune_mempool_with_reasons(&mut self) -> Vec<(String, PruneReason)> {
+        let height = self.height(); // same height the mempool admission rule uses
+        let mut by_sender: BTreeMap<String, Vec<Transaction>> = BTreeMap::new(); // pending transactions per sender
+        for tx in self.mempool.iter() {
+            by_sender
+                .entry(tx.from.clone())
+                .or_default()
+                .push(tx.clone()); // group a copy by its sender
+        }
+        // The transactions of the block that was just connected: an entry with a
+        // used nonce that is among them was confirmed by this very block.
+        let tip_txids: std::collections::HashSet<String> = self
+            .chain
+            .last()
+            .map(|b| b.transactions.iter().map(|t| t.txid.clone()).collect())
+            .unwrap_or_default();
+        let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new(); // txids that stay
+        let mut removed: Vec<(String, PruneReason)> = Vec::new(); // every other entry, with its reason
+        for (sender, mut txs) in by_sender {
+            txs.sort_by_key(|t| t.nonce); // a sender's transactions must be checked in nonce order
+
+            // A failed state read must not look like "nonce 0, balance 0": that
+            // would drop valid entries. When the account cannot be read the
+            // sender's entries are kept and checked again after the next block.
+            let account = match self.state.get_account(&sender) {
+                Ok(a) => a,
+                Err(e) => {
+                    println!("[mempool] cleanup skipped for {}: {}", sender, e);
+                    for tx in txs {
+                        keep.insert(tx.txid);
+                    }
+                    continue;
+                }
+            };
+            let mut expected = account.map(|a| a.nonce).unwrap_or(0); // next nonce the chain accepts from this sender
+            let mut budget = u128::from(self.mature_balance_at(&sender, height)); // what the sender can still spend
+
+            // The key the next transaction must present: the account's active
+            // auth hash, advanced by every pending entry that is kept (each one
+            // announces the key of the next). `None` only for an address that
+            // cannot be decoded; such an entry never passed admission.
+            let mut auth = self.state.auth_hash_of(&sender);
+            let mut stopped = false; // an earlier entry ended this sender's queue
+            for tx in txs {
+                if stopped {
+                    removed.push((tx.txid, PruneReason::FollowsDroppedTx));
+                    continue; // needs an entry that is gone: it can never be mined
+                }
+                if tx.nonce < expected {
+                    // nonce already used (mined or conflicting): drop only this entry
+                    let reason = if tip_txids.contains(&tx.txid) {
+                        PruneReason::AlreadyConfirmed
+                    } else {
+                        PruneReason::NonceAlreadyUsed
+                    };
+                    removed.push((tx.txid, reason));
+                    continue;
+                }
+                if tx.nonce != expected {
+                    // a nonce gap: this and every later entry can never be mined
+                    removed.push((tx.txid, PruneReason::NonceGap));
+                    stopped = true;
+                    continue;
+                }
+                if let Some(active) = auth.as_ref() {
+                    if validation::rule_auth_hash_with(&tx, active).is_err() {
+                        // a block rotated the key: this entry (and every later one,
+                        // which is built on its key) can never be mined
+                        removed.push((tx.txid, PruneReason::AuthHashMismatch));
+                        stopped = true;
+                        continue;
+                    }
+                }
+                let cost = u128::from(tx.amount) + u128::from(tx.fee); // amount plus fee leaves the balance
+                if cost > budget {
+                    // not affordable: this and every later entry are dropped
+                    removed.push((tx.txid, PruneReason::InsufficientBalance));
+                    stopped = true;
+                    continue;
+                }
+                budget -= cost; // reserve the coins for this transaction
+                auth = Some(tx.next_auth_hash.clone()); // the next entry must use the key announced here
+                expected = match expected.checked_add(1) {
+                    Some(v) => v, // the next transaction of this sender needs the next nonce
+                    None => {
+                        // nonce space exhausted
+                        removed.push((tx.txid, PruneReason::NonceExhausted));
+                        stopped = true;
+                        continue;
+                    }
+                };
+                keep.insert(tx.txid.clone()); // this transaction can still be mined
+            }
+        }
+        self.mempool.retain(|t| keep.contains(&t.txid)); // drop everything that is not kept
+        self.mempool_timestamps.retain(|id, _| keep.contains(id)); // keep the arrival-time map in sync
+        removed
+    }
+
+    /// After a reorganization has SUCCEEDED: give the mempool its transactions
+    /// back. The transactions of the blocks that left the active chain
+    /// (`abandoned`) and the transactions that were pending are admitted again,
+    /// one by one and in that order, through the normal admission rules
+    /// (`add_transaction_checked`) against the NEW state. So:
+    ///
+    /// * a transaction that the new chain confirmed has a used nonce and is
+    ///   refused: it does not come back;
+    /// * consecutive nonces of one sender are admitted in order, with the
+    ///   pending balance counted;
+    /// * pending entries of every other user are not lost.
+    ///
+    /// It must only be called after the switch is done; a failed reorganization
+    /// leaves the mempool alone. Returns `(admitted, tried)`.
+    pub fn requeue_after_reorg(&mut self, abandoned: &[Block]) -> (usize, usize) {
+        let mut pending = std::mem::take(&mut self.mempool);
+        let stamps = std::mem::take(&mut self.mempool_timestamps);
+        // A sender's pending entries must be admitted in nonce order.
+        pending.sort_by_key(|t| t.nonce);
+        let mut candidates: Vec<Transaction> = Vec::new();
+        for block in abandoned {
+            for tx in &block.transactions {
+                if !validation::is_special_tx(tx) {
+                    candidates.push(tx.clone());
+                }
+            }
+        }
+        candidates.extend(pending);
+        let tried = candidates.len();
+        let mut admitted = 0usize;
+        for tx in candidates {
+            let txid = tx.txid.clone();
+            if self.add_transaction_checked(tx).is_ok() {
+                admitted += 1;
+                // An entry that was pending keeps its arrival time.
+                if let Some(ts) = stamps.get(&txid) {
+                    self.mempool_timestamps.insert(txid, *ts);
+                }
+            }
+        }
+        println!(
+            "[mempool] After a reorganization {} of {} transaction(s) are in the mempool again",
+            admitted, tried
+        );
+        (admitted, tried)
+    }
+
+    /// Put back a mempool entry that was taken out for a replace-by-fee
+    /// attempt which then failed. (SECURITY FIX: see `add_transaction`.)
+    fn restore_replaced(&mut self, replaced: Option<(usize, Transaction, Option<u64>)>) {
+        if let Some((pos, old_tx, old_ts)) = replaced {
+            let old_txid = old_tx.txid.clone(); // keep the id for the timestamp map
+            let at = pos.min(self.mempool.len()); // never insert past the end
+            self.mempool.insert(at, old_tx); // restore the original position
+            if let Some(ts) = old_ts {
+                self.mempool_timestamps.insert(old_txid, ts); // restore its arrival time
+            }
+        }
+    }
+
+    /// Boolean wrapper kept for the callers that only need accept / reject.
     pub fn add_transaction(&mut self, tx: Transaction) -> bool {
+        self.add_transaction_checked(tx).is_ok()
+    }
+
+    /// Try to put `tx` into the mempool and say WHY when it is refused.
+    pub fn add_transaction_checked(&mut self, tx: Transaction) -> Result<(), String> {
+        if let Some(f) = &self.fault {
+            return Err(format!("node halted, chain state is inconsistent: {}", f));
+        }
         self.evict_expired_transactions();
 
-        // Reject a transaction that was already mined, even when the
-        // mempool no longer contains it. Without this check, a peer that
-        // rebroadcasts an old transaction would put it back into the
-        // mempool, and the next mining attempt would fail because the
-        // state nonce has already moved past the transaction nonce.
-        if self.is_txid_in_chain(&tx.txid) {
-            println!(
-                "[mempool] Rejected tx {}: already included in a block",
-                tx.txid
-            );
-            return false;
+        // SECURITY FIX: coinbase / genesis transactions must never enter the
+        // mempool (validate_transaction treats them as valid special cases).
+        if validation::is_special_tx(&tx) {
+            return Err("coinbase and genesis transactions cannot enter the mempool".to_string());
         }
+
+        // SECURITY FIX (cheap early reject): a nonce below the account nonce
+        // was already used, so the transaction is stale or a replay. This
+        // avoids the expensive full-chain scan below for such spam.
+        if tx.nonce < self.nonce_of(&tx.from) {
+            return Err(format!(
+                "nonce {} was already used (account nonce is {})",
+                tx.nonce,
+                self.nonce_of(&tx.from)
+            ));
+        }
+
+        // A transaction that was already mined has a used nonce, so the check
+        // above rejects it. The former full-chain scan (`is_txid_in_chain`,
+        // O(chain length) per transaction) was a CPU DoS and is not needed.
 
         if self.mempool.iter().any(|t| t.txid == tx.txid) {
-            return false;
+            return Err("transaction is already in the mempool".to_string());
         }
 
-        let rbf_pos = self.mempool.iter().position(|t| t.from == tx.from && t.nonce == tx.nonce);
+        let rbf_pos = self
+            .mempool
+            .iter()
+            .position(|t| t.from == tx.from && t.nonce == tx.nonce);
+
+        // Holds the entry removed for replacement so it can be restored if the
+        // new transaction turns out to be invalid.
+        let mut replaced: Option<(usize, Transaction, Option<u64>)> = None;
 
         if let Some(pos) = rbf_pos {
             let old_tx = &self.mempool[pos];
             let old_fee_rate = Self::fee_rate(old_tx);
             let new_fee_rate = Self::fee_rate(&tx);
 
-            let min_bump = old_fee_rate
-                .checked_mul(RBF_MIN_FEE_BUMP_PERCENT)
-                .unwrap_or(u64::MAX) / 100;
+            let min_bump = old_fee_rate.saturating_mul(RBF_MIN_FEE_BUMP_PERCENT) / 100;
             let min_new_fee_rate = old_fee_rate.saturating_add(min_bump.max(1));
 
             if new_fee_rate >= min_new_fee_rate {
@@ -704,15 +1253,41 @@ impl Blockchain {
                     "[mempool] RBF: Replacing tx {} (fee rate {}) with {} (fee rate {})",
                     old_tx.txid, old_fee_rate, tx.txid, new_fee_rate
                 );
-                self.mempool_timestamps.remove(&old_tx.txid);
-                self.mempool.remove(pos);
+                // SECURITY FIX: the old transaction used to be deleted here,
+                // BEFORE the replacement was validated. Anyone could evict a
+                // victim's pending transaction by sending an unsigned
+                // look-alike with a higher fee. Now it is only taken out
+                // temporarily and restored when validation fails.
+                let old_txid = old_tx.txid.clone(); // id of the entry being replaced
+                let old_ts = self.mempool_timestamps.remove(&old_txid); // remember arrival time
+                let removed = self.mempool.remove(pos); // take the old entry out for now
+                replaced = Some((pos, removed, old_ts)); // keep it for a possible restore
             } else {
                 println!(
                     "[mempool] Rejected RBF attempt: new fee rate {} < required {}",
                     new_fee_rate, min_new_fee_rate
                 );
-                return false;
+                return Err(format!(
+                    "replacement fee rate {} is below the required {}",
+                    new_fee_rate, min_new_fee_rate
+                ));
             }
+        }
+
+        // SECURITY FIX (mempool flooding): one sender may only keep a limited
+        // number of unconfirmed transactions. A replaced entry was already
+        // taken out above, so a replacement never counts twice.
+        let sender_pending = self.mempool.iter().filter(|t| t.from == tx.from).count(); // pending entries of this sender
+        if sender_pending >= MAX_PENDING_TXS_PER_SENDER {
+            println!(
+                "[mempool] Rejected tx {}: {} already has {} unconfirmed transactions",
+                tx.txid, tx.from, sender_pending
+            );
+            self.restore_replaced(replaced); // keep the original entry
+            return Err(format!(
+                "too many unconfirmed transactions for {} (limit {}); wait for a block",
+                tx.from, MAX_PENDING_TXS_PER_SENDER
+            ));
         }
 
         match validation::validate_transaction(self, &tx) {
@@ -722,7 +1297,8 @@ impl Blockchain {
                     "[mempool] Rejected tx {}: [{}] {}",
                     tx.txid, e.code, e.message
                 );
-                return false;
+                self.restore_replaced(replaced); // the replacement is invalid: keep the original
+                return Err(format!("[{}] {}", e.code, e.message));
             }
         }
 
@@ -735,25 +1311,32 @@ impl Blockchain {
                 "[mempool] Rejected tx {}: fee rate {} < dynamic minRelayTxFee {} (mempool size: {} bytes)",
                 tx.txid, fee_rate, current_min_fee, self.mempool_size_bytes()
             );
-            return false;
+            self.restore_replaced(replaced); // keep the original entry
+            return Err(format!(
+                "fee rate {} is below the dynamic minimum relay fee {}",
+                fee_rate, current_min_fee
+            ));
         }
 
-        if self.mempool.len() >= MEMPOOL_MAX_TXS
-            || self.mempool_size_bytes() + tx_size > MAX_MEMPOOL_SIZE_BYTES
+        if (self.mempool.len() >= MEMPOOL_MAX_TXS
+            || self.mempool_size_bytes() + tx_size > MAX_MEMPOOL_SIZE_BYTES)
+            && !self.make_room_for(&tx, tx_size)
         {
-            if !self.make_room_for(&tx, tx_size) {
-                println!(
-                    "[mempool] Rejected tx {}: mempool full and fee rate {} is too low",
-                    tx.txid, fee_rate
-                );
-                return false;
-            }
+            println!(
+                "[mempool] Rejected tx {}: mempool full and fee rate {} is too low",
+                tx.txid, fee_rate
+            );
+            self.restore_replaced(replaced); // keep the original entry
+            return Err(
+                "mempool is full and the fee rate is too low to evict a cheaper transaction"
+                    .to_string(),
+            );
         }
 
         let now = (crate::utils::now_millis() / 1000) as u64;
         self.mempool_timestamps.insert(tx.txid.clone(), now);
         self.mempool.push(tx);
-        true
+        Ok(())
     }
 
     /// Build the next block from the mempool. Every transaction is
@@ -782,21 +1365,44 @@ impl Blockchain {
             }
             self.note_address(&tx.from);
             self.note_address(&tx.to);
+            // The same account write also rotates the sender's key: from now on
+            // only the key that hashes to `tx.next_auth_hash` may sign.
             self.state
-                .apply_transaction(&tx.from, &tx.to, tx.amount, tx.fee, tx.nonce, block.index)
+                .apply_transaction_with_auth(
+                    &tx.from,
+                    &tx.to,
+                    tx.amount,
+                    tx.fee,
+                    tx.nonce,
+                    block.index,
+                    &tx.next_auth_hash,
+                )
                 .map_err(|e| {
-                    format!("failed to apply tx {} in block {}: {}", tx.txid, block.index, e)
+                    format!(
+                        "failed to apply tx {} in block {}: {}",
+                        tx.txid, block.index, e
+                    )
                 })?;
-            // First spend reveals the public key: remember it so that later
-            // transactions of this sender can leave the key out.
-            if rules::pubkey_registry_active(block.index) && !tx.public_key.is_empty() {
-                self.state.register_pubkey(&tx.from, &tx.public_key)?;
-            }
         }
         self.note_address(&block.mined_for);
+        // The including miner gets subsidy - uncle rewards + fees (`reward`).
         self.state
             .credit_reward(&block.mined_for, block.reward, block.index)
             .map_err(|e| format!("failed to credit reward for block {}: {}", block.index, e))?;
+        // Every uncle miner gets 1/UNCLE_REWARD_DIVISOR of the subsidy, taken out
+        // of the same subsidy, in block order (the order is part of the state).
+        let uncle_reward = Block::uncle_reward_for(block.subsidy);
+        for u in &block.uncles {
+            self.note_address(&u.mined_for);
+            self.state
+                .credit_reward(&u.mined_for, uncle_reward, block.index)
+                .map_err(|e| {
+                    format!(
+                        "failed to credit uncle reward for block {}: {}",
+                        block.index, e
+                    )
+                })?;
+        }
         self.state.pending_root()
     }
 
@@ -809,6 +1415,12 @@ impl Blockchain {
     /// state on disk and in memory is untouched, so a bad block or a
     /// crash can never leave a half-applied state.
     pub fn connect_block(&mut self, block: &Block) -> Result<(), String> {
+        if let Some(f) = &self.fault {
+            return Err(format!("node halted, chain state is inconsistent: {}", f));
+        }
+        // Uncles must descend from this very chain. Every path that connects a
+        // block (mining, sync, reorganization, reindex) passes here.
+        validation::rule_block_uncle_ancestry(self, block).map_err(|e| e.to_string())?;
         self.state.abort_block();
         self.state.begin_block()?;
         let root = match self.stage_block(block) {
@@ -855,11 +1467,70 @@ impl Blockchain {
         next_index: u64,
         subsidy: u64,
     ) -> Result<(Vec<Transaction>, u64, String), String> {
+        // No uncles: the state root below matches a block without uncles.
+        self.build_block_candidate_with_uncles(candidates, miner, next_index, subsidy, &[])
+    }
+
+    /// Same as `build_block_candidate`, for a block that includes `uncles`: the
+    /// simulated rewards (and so the state root) follow the uncle split.
+    pub fn build_block_candidate_with_uncles(
+        &mut self,
+        candidates: Vec<Transaction>,
+        miner: &str,
+        next_index: u64,
+        subsidy: u64,
+        uncles: &[Block],
+    ) -> Result<(Vec<Transaction>, u64, String), String> {
         self.state.abort_block();
         self.state.begin_block()?;
-        let r = self.build_candidate_inner(candidates, miner, next_index, subsidy);
+        let r = self.build_candidate_inner(candidates, miner, next_index, subsidy, uncles);
         self.state.abort_block();
         r
+    }
+
+    /// Pick the uncles for the block at `next_index` out of `forks` (stale
+    /// blocks the node has seen). A fork block is taken only when the full
+    /// uncle rules accept it for that block, at most `max_uncles_per_block`
+    /// of them, oldest first (they are the closest to expiring).
+    pub fn select_uncles(&self, forks: &[Block], next_index: u64) -> Vec<Block> {
+        let limit = crate::consensus::rules::max_uncles_per_block_at(next_index);
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut sorted: Vec<&Block> = forks.iter().collect();
+        sorted.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.hash.cmp(&b.hash)));
+        let mut picked: Vec<Block> = Vec::new();
+        for f in sorted {
+            if picked.len() >= limit {
+                break;
+            }
+            let mut h = f.header_only();
+            h.uncles.clear();
+            // Try the block as it would look with the uncles picked so far plus this one.
+            let mut trial = picked.clone();
+            trial.push(h.clone());
+            let mut probe = match Block::new_for(
+                next_index,
+                String::new(),
+                0,
+                0,
+                0,
+                Vec::new(),
+                String::new(),
+                0,
+            ) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            probe.uncles = trial;
+            probe.uncles_hash = Block::compute_uncles_hash(&probe.uncles);
+            if validation::rule_block_uncles_header(&probe).is_ok()
+                && validation::rule_block_uncle_ancestry(self, &probe).is_ok()
+            {
+                picked.push(h);
+            }
+        }
+        picked
     }
 
     fn build_candidate_inner(
@@ -868,6 +1539,7 @@ impl Blockchain {
         miner: &str,
         next_index: u64,
         subsidy: u64,
+        uncles: &[Block],
     ) -> Result<(Vec<Transaction>, u64, String), String> {
         // Highest fee rate first (as miners normally do). A sender's
         // transactions must stay in nonce order, so each sender has a
@@ -888,7 +1560,8 @@ impl Blockchain {
 
         let mut valid: Vec<Transaction> = Vec::new();
         let mut fees: u64 = 0;
-        while valid.len() < crate::consensus::rules::MAX_TX_PER_BLOCK {
+        let block_cap = crate::consensus::rules::max_tx_per_block_at(next_index);
+        while valid.len() < block_cap {
             let sender = match heap.pop() {
                 Some((_, Reverse(s))) => s,
                 None => break,
@@ -901,25 +1574,22 @@ impl Blockchain {
             let accepted = !(validation::is_special_tx(&tx) || self.is_txid_in_chain(&tx.txid))
                 && validation::validate_tx_for_block(self, &tx, next_index).is_ok()
                 && match fees.checked_add(tx.fee) {
-                    Some(nf) => {
-                        if self
-                            .state
-                            .apply_transaction(
-                                &tx.from, &tx.to, tx.amount, tx.fee, tx.nonce, next_index,
-                            )
-                            .is_ok()
-                        {
+                    // The state is only touched when the fee total still fits in u64.
+                    Some(nf) => match self.state.apply_transaction_with_auth(
+                        &tx.from,
+                        &tx.to,
+                        tx.amount,
+                        tx.fee,
+                        tx.nonce,
+                        next_index,
+                        &tx.next_auth_hash,
+                    ) {
+                        Ok(()) => {
                             fees = nf;
-                            if rules::pubkey_registry_active(next_index)
-                                && !tx.public_key.is_empty()
-                            {
-                                let _ = self.state.register_pubkey(&tx.from, &tx.public_key);
-                            }
                             true
-                        } else {
-                            false
                         }
-                    }
+                        Err(_) => false,
+                    },
                     None => false,
                 };
 
@@ -933,17 +1603,30 @@ impl Blockchain {
                 queues.remove(&sender);
             }
         }
+        // The same split `stage_block` applies: the miner gets the subsidy minus
+        // the uncle rewards plus the fees, every uncle miner gets its share.
+        let uncle_reward = Block::uncle_reward_for(subsidy);
+        let paid = Block::uncles_total_for(subsidy, uncles.len())
+            .ok_or_else(|| "uncle reward overflow".to_string())?;
         let reward = subsidy
-            .checked_add(fees)
+            .checked_sub(paid)
+            .and_then(|net| net.checked_add(fees))
             .ok_or_else(|| "block reward overflow".to_string())?;
         self.state.credit_reward(miner, reward, next_index)?;
+        for u in uncles {
+            self.state
+                .credit_reward(&u.mined_for, uncle_reward, next_index)?;
+        }
         let root = self.state.pending_root()?;
         Ok((valid, fees, root))
     }
 
     pub fn mine_pending(&mut self) -> Result<u64, String> {
         let prev = self.chain.last().unwrap().clone();
-        let next_index = prev.index + 1;
+        let next_index = prev
+            .index
+            .checked_add(1)
+            .ok_or_else(|| "block index overflow".to_string())?;
         let subsidy = Self::calculate_reward(next_index);
         let miner = prev.mined_for.clone();
 
@@ -951,12 +1634,10 @@ impl Blockchain {
         let (valid_txs, total_fees, root) =
             self.build_block_candidate(txs, &miner, next_index, subsidy)?;
 
-        let reward = subsidy
-            .checked_add(total_fees)
-            .ok_or_else(|| "block reward overflow".to_string())?;
+        // Only the subsidy creates new coins; the fees are already in circulation.
         let new_supply = self
             .circulating_supply()
-            .checked_add(reward)
+            .checked_add(subsidy)
             .ok_or_else(|| "circulating supply overflow".to_string())?;
         if new_supply > spec::MAX_SUPPLY {
             return Err("max supply reached".into());
@@ -980,65 +1661,107 @@ impl Blockchain {
 
         self.connect_block(&new_block)?;
         let nonce = new_block.nonce;
-        self.mempool.clear();
-        self.mempool_timestamps.clear();
         self.chain.push(new_block);
         self.adjust_difficulty();
+        // SECURITY FIX: the whole mempool used to be wiped here, deleting the
+        // still-valid pending transactions of every other user. Only entries
+        // that the new block made unusable are dropped now.
+        self.prune_mempool_after_block();
         Ok(nonce)
     }
 
-    pub fn adjust_difficulty(&mut self) {
-        if spec::current_network() == spec::Network::Regtest {
-            return;
+    /// The `nbits` that `blocks[height]` must carry, from the blocks BEFORE it
+    /// only (its own timestamp is not used). `None` for the genesis block and
+    /// for a height that is not in `blocks`. This is the rule `validate_chain`
+    /// applies to every historical block.
+    pub fn expected_nbits_at(blocks: &[Block], height: usize) -> Option<u32> {
+        if height == 0 || height >= blocks.len() {
+            return None;
         }
-
-        let height = self.height();
-        if height == 0 || !height.is_multiple_of(spec::DIFFICULTY_ADJUST_INTERVAL) {
-            return;
-        }
-
-        let interval = spec::DIFFICULTY_ADJUST_INTERVAL as usize;
-
-        let last_mtp = self.median_time_past_at(height as usize);
-        let first_mtp = self.median_time_past_at((height as usize) - interval);
-
-        let actual_time_secs = last_mtp.saturating_sub(first_mtp) as u64;
-        let expected_time_secs = spec::POW_TARGET_TIMESPAN_SECS;
-
-        if actual_time_secs == 0 {
-            return;
-        }
-
-        let current_target = pow::nbits_to_target(self.nbits);
-
-        let mut scale = (actual_time_secs as u128)
-            .checked_mul(256)
-            .unwrap_or(u128::MAX) / (expected_time_secs as u128);
-
-        if scale < 64 { scale = 64; }
-        if scale > 1024 { scale = 1024; }
-
-        let new_target = scale_target(&current_target, scale);
-        let new_nbits = target_to_nbits(&new_target);
-
-        if new_nbits != self.nbits {
-            self.nbits = new_nbits;
-        }
+        let parent = &blocks[height - 1];
+        Some(Blockchain::nbits_after_view(
+            parent.index,
+            parent.nbits,
+            &|h| blocks.get(h as usize).map(|b| b.timestamp),
+        ))
     }
 
-    fn median_time_past_at(&self, height: usize) -> i64 {
-        let start = height.saturating_sub(10);
-        let mut timestamps: Vec<i64> = self.chain[start..=height]
-            .iter()
-            .map(|b| (b.timestamp / 1000) as i64)
-            .collect();
-
-        if timestamps.is_empty() {
-            return 0;
+    /// The `nbits` the block after `tip` must carry, computed from a VIEW of a
+    /// branch: `ts_at(i)` gives the timestamp (milliseconds) of block `i` of
+    /// that branch. The active chain uses its own blocks (`adjust_difficulty`);
+    /// a side branch passes a view that follows the branch (so a fork right at
+    /// a retarget boundary can be verified and, if it is heavier, adopted).
+    ///
+    /// The window is measured with the median-time-past at both ends, so single
+    /// timestamps cannot skew it, and `compute_retarget` applies the 0.25x-4x clamp.
+    pub fn nbits_after_view(tip: u64, tip_nbits: u32, ts_at: &dyn Fn(u64) -> Option<u128>) -> u32 {
+        let net = spec::current_network();
+        if net == spec::Network::Regtest {
+            return net.genesis_nbits(); // regtest never retargets
         }
+        if tip.saturating_add(1) == rules::xephash_activation_height() {
+            // The first Xephash block restarts the difficulty.
+            return rules::xephash_start_nbits();
+        }
+        if !rules::retarget_after(tip) {
+            return tip_nbits;
+        }
+        // The window is the retarget interval of the segment `tip` is in (see
+        // `rules::retarget_segment_in`); its target time is that many block
+        // times (the block time in force at `tip`).
+        let interval = rules::retarget_interval_at(tip);
+        let timespan = interval.saturating_mul(rules::target_spacing_at(tip));
+        if tip < interval {
+            return tip_nbits; // not enough history
+        }
+        let median_time_past = |height: u64| -> Option<i64> {
+            let mut times: Vec<i64> = Vec::with_capacity(11);
+            for i in height.saturating_sub(10)..=height {
+                times.push(timestamp_secs(ts_at(i)?));
+            }
+            times.sort();
+            Some(times[times.len() / 2])
+        };
+        let (last, first) = match (median_time_past(tip), median_time_past(tip - interval)) {
+            (Some(l), Some(f)) => (l, f),
+            _ => return tip_nbits, // history not available
+        };
+        // The block timestamps never go back (`rule_block_timestamp_monotonic`),
+        // so the median-time-past at the end of the window is never below the one
+        // at its start. Should a view ever say otherwise, a negative span must
+        // not wrap into a huge unsigned one (that would read as "very slow
+        // blocks" and ease the difficulty by the maximum): it counts as no usable
+        // measurement and the difficulty stays.
+        let span = u64::try_from(last.saturating_sub(first)).unwrap_or(0);
+        compute_retarget(tip_nbits, span, timespan)
+    }
 
-        timestamps.sort();
-        timestamps[timestamps.len() / 2]
+    /// Recompute `self.nbits` purely from the chain (idempotent): correct
+    /// after every block, after a restart and after a reorg.
+    ///
+    /// * Before the Xephash activation: retargeted every `retarget_interval`
+    ///   blocks (2,400 blocks = 10 hours), counted from block 0.
+    /// * From the activation: the difficulty restarts at
+    ///   `rules::xephash_start_nbits()` and is retargeted every `retarget_interval`
+    ///   blocks, counted from the activation.
+    /// * `retarget_interval` is a scheduled RULE parameter (not in the genesis
+    ///   hash); a change counts from its own activation height.
+    ///
+    /// Every block carries the difficulty it was mined with, so the difficulty
+    /// of the next block follows from the tip alone: unchanged, restarted at
+    /// the Xephash activation, or retargeted from the last window. This is
+    /// O(1) per block. (Walking all windows from genesis would cost one
+    /// retarget per 2,400 blocks of history on every connected block.)
+    pub fn adjust_difficulty(&mut self) {
+        let tip = self.height();
+        let tip_nbits = match self.chain.last() {
+            Some(b) => b.nbits,
+            None => spec::current_network().genesis_nbits(),
+        };
+        let chain = &self.chain;
+        self.nbits = Blockchain::nbits_after_view(tip, tip_nbits, &|i| {
+            chain.get(i as usize).map(|b| b.timestamp)
+        });
     }
 
     pub fn is_valid(&mut self) -> bool {
@@ -1052,21 +1775,58 @@ impl Default for Blockchain {
     }
 }
 
+/// Compute `target * scale_256 / 256`, saturating at 2^256 - 1.
+/// (`scale_256` is a fixed-point ratio: 256 means "unchanged".)
 pub(crate) fn scale_target(target: &[u8; 32], scale_256: u128) -> [u8; 32] {
-    let mut result = [0u8; 32];
-    let mut carry: u128 = 0;
-
+    let mut prod = [0u8; 32]; // low 256 bits of target * scale_256
+    let mut carry: u128 = 0; // bits above 2^256
     for i in (0..32).rev() {
+        // One byte at a time, least significant byte first (big-endian array).
         let v = (target[i] as u128)
-            .checked_mul(scale_256)
-            .unwrap_or(u128::MAX)
-            .checked_add(carry)
-            .unwrap_or(u128::MAX);
-
-        result[i] = (v & 0xff) as u8;
+            .saturating_mul(scale_256)
+            .saturating_add(carry);
+        prod[i] = (v & 0xff) as u8;
         carry = v >> 8;
     }
-    result
+    // Dividing by 256 drops the lowest byte and moves the carry into the top byte.
+    if carry >> 8 != 0 {
+        return [0xff; 32]; // does not fit in 256 bits after the shift
+    }
+    let mut out = [0u8; 32];
+    out[0] = carry as u8; // bits 248..255 of the result
+    out[1..].copy_from_slice(&prod[..31]); // the remaining 31 bytes
+    out
+}
+
+/// The proof-of-work limit (easiest allowed target) as 32 bytes.
+pub(crate) fn pow_limit_bytes() -> [u8; 32] {
+    // pub(crate): also used by header validation
+    let mut out = [0xffu8; 32]; // fallback: no limit
+    if let Ok(b) = hex::decode(cpow::pow_limit()) {
+        if b.len() == 32 {
+            out.copy_from_slice(&b);
+        }
+    }
+    out
+}
+
+/// Pure retarget rule: the new compact difficulty after a window that took
+/// `actual_secs` while `expected_secs` were intended. The change is clamped
+/// to 0.25x .. 4x per window and never easier than the proof-of-work limit.
+pub fn compute_retarget(current_nbits: u32, actual_secs: u64, expected_secs: u64) -> u32 {
+    if actual_secs == 0 || expected_secs == 0 {
+        return current_nbits; // no usable measurement: keep the difficulty
+    }
+    // Fixed point ratio (256 = on schedule), clamped to 64..=1024 (0.25x..4x).
+    let ratio = (actual_secs as u128).saturating_mul(256) / expected_secs as u128;
+    let ratio = ratio.clamp(64, 1024);
+    let current_target = pow::nbits_to_target(current_nbits); // target of the old nbits
+    let mut new_target = scale_target(&current_target, ratio); // slow blocks => bigger target
+    let limit = pow_limit_bytes();
+    if new_target.as_slice() > limit.as_slice() {
+        new_target = limit; // never easier than the limit
+    }
+    target_to_nbits(&new_target)
 }
 
 fn target_to_nbits(target: &[u8; 32]) -> u32 {
@@ -1087,10 +1847,14 @@ fn target_to_nbits(target: &[u8; 32]) -> u32 {
         mantissa |= target[i + 2] as u32;
     }
 
-    if mantissa & 0x00800000 == 0 {
-        mantissa <<= 8;
-        return (((size - 1) as u32) << 24) | (mantissa & 0x00ffffff);
+    // The compact format reserves bit 23 of the mantissa as a sign bit. When
+    // the leading mantissa bit is set, shift the mantissa right by one byte
+    // and grow the size so that the value is never read as negative.
+    let mut size = size as u32;
+    if mantissa & 0x00800000 != 0 {
+        mantissa >>= 8;
+        size += 1;
     }
 
-    ((size as u32) << 24) | (mantissa & 0x00ffffff)
+    (size << 24) | (mantissa & 0x007fffff)
 }

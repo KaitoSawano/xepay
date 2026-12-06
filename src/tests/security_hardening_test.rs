@@ -26,40 +26,27 @@ fn with_temp_datadir<F: FnOnce()>(f: F) {
     std::env::remove_var("XEPC_DATADIR");
 }
 
-/// `compute_work` must be bounded for any valid nbits.
+/// `compute_work` must reflect the real difficulty (work = 2^256 / (target + 1)).
 ///
-/// A target that exceeds `u128::MAX` yields the minimum work (1), because
-/// the difficulty is trivially low. This mirrors the behaviour of
-/// reference node implementations, which clamp chainwork to 1 when the
-/// target is larger than the chainwork word size.
+/// The old formula returned 1 for every target above 2^128, which made the
+/// fork choice "longest chain". The work must now grow when the target shrinks.
 #[test]
-fn compute_work_is_bounded_for_valid_nbits() {
-    // Mainnet nbits (0x1e0ffff0) has a target that exceeds u128::MAX,
-    // so compute_work must return the minimum possible work (1).
-    let nbits = Network::Main.genesis_nbits();
-    let work = Block::compute_work(nbits);
-    assert_eq!(
-        work, 1,
-        "compute_work must return 1 for a target that exceeds u128::MAX"
-    );
+fn compute_work_follows_difficulty() {
+    // Mainnet genesis nbits 0x1e0ffff0: target = 0x0ffff0 * 2^(8*27).
+    let main_work = Block::compute_work(Network::Main.genesis_nbits());
+    assert!(main_work > 1, "mainnet work must be larger than 1"); // no longer clamped to 1
 
-    // Regtest nbits (0x207fffff) also has a target that exceeds u128::MAX.
-    let regtest_nbits = Network::Regtest.genesis_nbits();
-    let regtest_work = Block::compute_work(regtest_nbits);
-    assert_eq!(
-        regtest_work, 1,
-        "compute_work must return 1 for Regtest nbits"
-    );
+    // Regtest 0x207fffff: target ~ 2^255, so the work is exactly 2.
+    let regtest_work = Block::compute_work(Network::Regtest.genesis_nbits());
+    assert_eq!(regtest_work, 2, "regtest work must be 2");
 
-    // 0x1000ffff: exponent 16, target = 0x00ffff * 2^104.
-    // The first 16 bytes of the target are all zero, so the target fits
-    // in u128. compute_work must return a value greater than 1.
-    let small_nbits = 0x1000ffffu32;
-    let small_work = Block::compute_work(small_nbits);
-    assert!(
-        small_work > 1,
-        "compute_work must return work > 1 for a target that fits in u128"
-    );
+    // A harder (smaller) target must always give more work.
+    let harder = Block::compute_work(0x1d00ffffu32);
+    assert!(harder > main_work, "smaller target must mean more work");
+
+    // 0x1000ffff has a tiny target: the work is huge (saturates at u128::MAX).
+    let small_work = Block::compute_work(0x1000ffffu32);
+    assert!(small_work > harder, "tiny target must mean huge work");
 }
 
 /// `compute_work` must return `u128::MAX` only for a zero target.
@@ -89,23 +76,13 @@ fn mempool_eviction_keeps_high_total_fee() {
         chain.mempool.clear();
 
         // Small transaction with high fee rate but low total fee.
-        let mut small_tx = xepay::transaction::Transaction::new(
-            "xreg1qsmall",
-            "xreg1qdest1",
-            1,
-            10_000,
-            0,
-        );
+        let mut small_tx =
+            xepay::transaction::Transaction::new("xreg1qsmall", "xreg1qdest1", 1, 10_000, 0);
         small_tx.txid = small_tx.compute_txid();
 
         // Large transaction with lower fee rate but higher total fee.
-        let mut large_tx = xepay::transaction::Transaction::new(
-            "xreg1qlarge",
-            "xreg1qdest2",
-            1,
-            100_000,
-            0,
-        );
+        let mut large_tx =
+            xepay::transaction::Transaction::new("xreg1qlarge", "xreg1qdest2", 1, 100_000, 0);
         large_tx.txid = large_tx.compute_txid();
 
         let small_size = Blockchain::tx_size_bytes(&small_tx);
@@ -192,9 +169,66 @@ fn reorg_with_missing_state_root_is_rejected() {
             result.is_err(),
             "reorg with missing state root must be rejected"
         );
+        // The forged block2 (chainwork set to u128::MAX by hand, no valid
+        // proof of work) is now rejected by the full validation that runs
+        // before any rollback, or by the ancestor state-root check. Either
+        // way the error must say that the reorg was rejected.
+        let err = result.unwrap_err();
         assert!(
-            result.unwrap_err().contains("state root"),
-            "error must mention state root"
+            err.contains("rejected") || err.contains("state root"),
+            "reorg must be rejected, got: {}",
+            err
+        );
+        // The live chain must be untouched (still genesis + block1).
+        assert_eq!(
+            chain.chain.len(),
+            2,
+            "a rejected reorg must not change the chain"
         );
     });
+}
+
+// AES-GCM breaks completely when a (key, nonce) pair is used twice. Every
+// wallet entry must get its own nonce, also after a decrypt / encrypt cycle.
+#[test]
+fn wallet_encryption_never_reuses_a_nonce() {
+    use std::collections::HashSet;
+    use xepay::wallet::Wallet;
+
+    let mut w = Wallet::new();
+    for i in 0..4 {
+        w.add_new_address(format!("entry-{}", i));
+    }
+    w.encrypt("correct horse battery staple").expect("encrypt");
+    let first: Vec<String> = w
+        .entries
+        .iter()
+        .map(|e| e.encryption_nonce.clone())
+        .collect();
+    assert_eq!(
+        first.iter().collect::<HashSet<_>>().len(),
+        first.len(),
+        "nonces must be unique"
+    );
+
+    // Decrypt, then encrypt the same wallet again: all nonces must be new.
+    let mut plain = w.decrypt("correct horse battery staple").expect("decrypt");
+    plain
+        .encrypt("correct horse battery staple")
+        .expect("encrypt again");
+    let second: Vec<String> = plain
+        .entries
+        .iter()
+        .map(|e| e.encryption_nonce.clone())
+        .collect();
+    assert!(
+        first.iter().all(|n| !second.contains(n)),
+        "a nonce was reused across saves"
+    );
+
+    // And it still decrypts to the same secrets.
+    let back = plain
+        .decrypt("correct horse battery staple")
+        .expect("decrypt");
+    assert_eq!(back.entries.len(), 4);
 }

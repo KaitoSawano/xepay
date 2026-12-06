@@ -23,12 +23,30 @@ const SHA3_256_RATE: usize = 136;
 
 /// Keccak-f[1600] round constants.
 const ROUND_CONSTANTS: [u64; 24] = [
-    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
-    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
-    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
-    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
-    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
-    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808a,
+    0x8000000080008000,
+    0x000000000000808b,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008a,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000a,
+    0x000000008000808b,
+    0x800000000000008b,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800a,
+    0x800000008000000a,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
 ];
 
 /// Rotation offsets for the rho step.
@@ -41,6 +59,9 @@ const ROTATION_OFFSETS: [[u32; 5]; 5] = [
 ];
 
 /// Keccak-f[1600] permutation.
+// The loop variables are lane coordinates (x, y) of the 5x5 Keccak state and are
+// used in index arithmetic, so the "iterate directly" suggestion does not apply.
+#[allow(clippy::needless_range_loop)]
 fn keccak_f1600(state: &mut [u64; 25]) {
     for round in 0..24 {
         // Theta step.
@@ -137,6 +158,8 @@ pub fn sha3_256(data: &[u8]) -> [u8; SHA3_256_OUTPUT_SIZE] {
 }
 
 /// Compute SHA3-256 of the given data, returning a lowercase hex string.
+/// Needs the `hex` crate, so it is only built with the `full` feature.
+#[cfg(feature = "full")]
 pub fn sha3_256_hex(data: &[u8]) -> String {
     let digest = sha3_256(data);
     hex::encode(digest)
@@ -208,6 +231,8 @@ impl Sha3_256 {
         out
     }
 
+    /// Hex variant of `finalize` (only built with the `full` feature).
+    #[cfg(feature = "full")]
     pub fn finalize_hex(self) -> String {
         hex::encode(self.finalize())
     }
@@ -227,7 +252,8 @@ impl Default for Sha3_256 {
     }
 }
 
-#[cfg(test)]
+// The tests use the hex helpers, so they need the `full` feature as well.
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
 
@@ -313,12 +339,30 @@ mod tests {
     #[test]
     fn test_rate_boundaries() {
         let cases: [(usize, &str); 6] = [
-            (135, "fded8fd9d6551c601eeb3b7c6bc5e5cfd8aad1d015b7e9aaa9c9b9475231d5e2"),
-            (136, "cf3ccff92480a29160c2d38317c430e14749bfee1788106957dfe73f8c4930e5"),
-            (137, "ce9d7dc90913ee5d92745019479a5352c6d6279bef18ed07dc0a83ee8084daca"),
-            (271, "0153fcdb6825d836b10835ccb3999dc1d8b68492f77e7e38afa31f8e244bd7af"),
-            (272, "b7ccd55b6c2c3fa144c9e0624059294975a348b02f321abe289701d3012f7794"),
-            (273, "4827800416bd25b01f53360454943ef688112eaee40422929a59af596a2c0be7"),
+            (
+                135,
+                "fded8fd9d6551c601eeb3b7c6bc5e5cfd8aad1d015b7e9aaa9c9b9475231d5e2",
+            ),
+            (
+                136,
+                "cf3ccff92480a29160c2d38317c430e14749bfee1788106957dfe73f8c4930e5",
+            ),
+            (
+                137,
+                "ce9d7dc90913ee5d92745019479a5352c6d6279bef18ed07dc0a83ee8084daca",
+            ),
+            (
+                271,
+                "0153fcdb6825d836b10835ccb3999dc1d8b68492f77e7e38afa31f8e244bd7af",
+            ),
+            (
+                272,
+                "b7ccd55b6c2c3fa144c9e0624059294975a348b02f321abe289701d3012f7794",
+            ),
+            (
+                273,
+                "4827800416bd25b01f53360454943ef688112eaee40422929a59af596a2c0be7",
+            ),
         ];
         for (n, expected) in cases {
             assert_eq!(sha3_256_hex(&pattern(n)), expected, "length {}", n);

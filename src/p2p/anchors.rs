@@ -50,7 +50,7 @@ pub fn save_anchors(anchors: &[Anchor]) -> std::io::Result<()> {
     let path = anchors_path();
     let capped: Vec<&Anchor> = anchors.iter().take(MAX_BLOCK_RELAY_ONLY_ANCHORS).collect();
     let json = serde_json::to_string_pretty(&capped).map_err(std::io::Error::other)?;
-    std::fs::write(path, json)
+    datadir::write_atomic(&path, json.as_bytes(), false)
 }
 
 /// Delete the anchors file. Reference implementations delete anchors.dat after

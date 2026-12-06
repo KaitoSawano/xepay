@@ -1,0 +1,19 @@
+# Copyright (c) 2026 Aldianokto
+# Distributed under the Apache License, see the accompanying
+# file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
+
+[package]
+name = "xepay-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "XEPAY account/consensus core: Ed25519 witnesses, auto key-rotation, commit-reveal mempool"
+license = "Apache-2.0"
+
+[dependencies]
+# The ONLY external crate of this core (signatures only: SigningKey, VerifyingKey,
+# Signature and verify_strict).
+ed25519-dalek = "2.1"
+# Our own Xephash / SHA3-256 code. `default-features = false` switches off the
+# wallet-encryption helpers, so no other external crate is pulled in.
+xepay-crypto = { path = "../crypto", default-features = false }

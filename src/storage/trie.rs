@@ -131,6 +131,11 @@ impl StateTrie {
         self.leaves.len() // count of (key, value) pairs
     }
 
+    /// True when no leaf is stored.
+    pub fn is_empty(&self) -> bool {
+        self.leaves.is_empty()
+    }
+
     /// Drop every cached subtree hash on the path of `key`.
     fn invalidate(&mut self, key: &Hash32) {
         let nibs = key_nibbles(key); // the full path of the key
@@ -160,8 +165,8 @@ impl StateTrie {
     /// Compute the root hash of the whole trie.
     pub fn root(&mut self) -> Hash32 {
         match self.node(&[]) {
-            Some(h) => h,           // non-empty trie: hash of the top node
-            None => empty_root(),   // no leaves: the constant empty root
+            Some(h) => h,         // non-empty trie: hash of the top node
+            None => empty_root(), // no leaves: the constant empty root
         }
     }
 
@@ -280,7 +285,9 @@ mod tests {
         let mut inc = StateTrie::new(); // trie updated step by step (uses the cache)
         let mut seed: u64 = 12345; // simple deterministic random generator
         for _ in 0..500 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); // next random value
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407); // next random value
             let id = (seed >> 33) % 80; // pick one of 80 keys
             if (seed >> 20) % 5 == 0 {
                 inc.remove(&k(id)); // sometimes delete

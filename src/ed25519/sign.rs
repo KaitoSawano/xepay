@@ -2,13 +2,14 @@
 // Distributed under the Apache License, see the accompanying
 // file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
 
-//! ML-DSA-65 signing for XEPAY.
+//! Ed25519 signing for XEPAY.
 
-use ml_dsa::{MlDsa65, SigningKey, Signer};
+use ed25519_dalek::{Signer, SigningKey};
 
-use super::SECRET_KEY_SIZE;
+use super::{wipe, SECRET_KEY_SIZE};
 
-/// Sign a message with a 32-byte ML-DSA-65 seed.
+/// Sign a message with the 32-byte seed of ONE Ed25519 key (the `secret_key`
+/// of a pair returned by `KeyPair::key_at`).
 pub fn sign(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
     if secret_key.len() != SECRET_KEY_SIZE {
         return Err(format!(
@@ -18,12 +19,13 @@ pub fn sign(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let seed: [u8; 32] = secret_key
+    let mut seed: [u8; SECRET_KEY_SIZE] = secret_key
         .try_into()
         .map_err(|_| "secret key must be exactly 32 bytes".to_string())?;
 
-    let sk = SigningKey::<MlDsa65>::from_seed(&seed.into());
-    let signature = sk.sign(message);
+    let signing_key = SigningKey::from_bytes(&seed);
+    wipe(&mut seed); // the key object holds its own copy now
+    let signature = signing_key.sign(message);
 
-    Ok(signature.encode().to_vec())
+    Ok(signature.to_bytes().to_vec())
 }

@@ -13,7 +13,8 @@ use tokio::sync::{mpsc, RwLock};
 use xepay::block::Block;
 use xepay::config::Config;
 use xepay::consensus::spec::{self, Network};
-use xepay::p2p::network::{spawn, NetworkCommand, NetworkConfig, PeerRegistry};
+use xepay::p2p::addnode;
+use xepay::p2p::network::{spawn_with_added_nodes, NetworkCommand, NetworkConfig, PeerRegistry};
 use xepay::rpc::{self, RpcServer};
 use xepay::storage;
 
@@ -24,21 +25,56 @@ fn main() {
     let mut selected_network = Network::Main;
     let mut is_daemon_child = false;
     let mut reindex = false;
+    let mut daemon = false;
+    let mut print_to_console = false;
 
     for arg in &args[1..] {
         match arg.as_str() {
             "-testnet" | "--testnet" => selected_network = Network::Test,
             "-regtest" | "--regtest" => selected_network = Network::Regtest,
             "-reindex" | "--reindex" => reindex = true,
+            "-daemon" | "--daemon" => daemon = true,
+            "-printtoconsole" | "--printtoconsole" => print_to_console = true,
+            "-version" | "-v" => {
+                println!("xepayd {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "--daemon-child" => is_daemon_child = true,
-            "--help" | "-h" => {
-                println!("Usage: xepayd [-testnet|--testnet] [-regtest|--regtest] [-reindex]");
+            "--help" | "-help" | "-h" | "-?" => {
+                println!("Usage: xepayd [options]");
+                println!("  -testnet | -regtest   select the network (default: mainnet)");
+                println!("  -daemon               run the node in the background (output goes to debug.log)");
+                println!("  -printtoconsole       print the log to the console (the default in the foreground)");
+                println!("  -datadir=<dir>        data directory");
+                println!(
+                    "  -conf=<file>          configuration file (relative to the data directory)"
+                );
+                println!(
+                    "  -pid=<file>           PID file (default: xepayd.pid in the data directory)"
+                );
+                println!("  -rpcport=<port>       RPC port (default: 7554 mainnet, 12254 testnet)");
+                println!("  -rpcbind=<addr>       RPC address (host:port, or an IP that keeps the RPC port)");
+                println!("  -rpcuser=<user>, -rpcpassword=<password>   RPC login (the cookie file keeps working)");
+                println!("  -port=<port>          P2P port (default: 7555 mainnet, 12255 testnet)");
+                println!("  -bind=<addr:port>     P2P listen address (-listen= works too)");
+                println!("  -addnode=<host[:port]>   keep a connection to this node (repeatable)");
+                println!("  -bootstrap=<host:port>   bootstrap node instead of the DNS seeds (repeatable)");
+                println!("  -miningaddress=<addr> default mining address");
+                println!("  -reindex              rebuild the state database from the block files");
+                println!("  -version, -help       show the version or this help");
+                println!("Every option also works with a double dash (--daemon).");
                 return;
             }
             "--version" => {
                 println!("xepayd {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
+            other if xepay::datadir::apply_path_option(other) => {}
+            other
+                if xepay::config::apply_cli_option(other).unwrap_or_else(|e| {
+                    eprintln!("error: {}", e);
+                    std::process::exit(1);
+                }) => {}
             other if other.starts_with('-') => {
                 eprintln!("error: unknown option: {}", other);
                 std::process::exit(1);
@@ -50,14 +86,22 @@ fn main() {
         }
     }
 
+    if daemon && print_to_console {
+        eprintln!("error: -daemon cannot be combined with -printtoconsole");
+        std::process::exit(1);
+    }
+
     spec::set_current_network(selected_network);
 
     if reindex {
         std::env::set_var("XEPAY_REINDEX", "1");
     }
 
-    if !is_daemon_child {
-        install_detach_signal_handler();
+    // `xepayd -daemon`: start the node in the background right away and
+    // return to the shell once it answers RPC calls. If the background
+    // process cannot be started the node keeps running in the foreground.
+    if daemon && !is_daemon_child {
+        detach_to_background();
     }
 
     println!(
@@ -67,10 +111,8 @@ fn main() {
     if is_daemon_child {
         println!("[daemon] running in the background.");
     } else {
-        println!(
-            "Press Ctrl+C to detach the node into the background (the node will keep running)."
-        );
-        println!("Use `./xepay stop` to stop the node completely.");
+        println!("Press Ctrl+C to stop the node (or use `./xepay stop`).");
+        println!("Use `./xepayd -daemon` to run the node in the background.");
     }
 
     tokio::runtime::Builder::new_multi_thread()
@@ -82,6 +124,10 @@ fn main() {
 
 async fn async_main(selected_network: Network, is_daemon_child: bool) {
     let config = Config::load_or_default();
+    if let Err(e) = xepay::rpc_auth::validate(&config.rpc_user, &config.rpc_password) {
+        eprintln!("error: {}", e);
+        std::process::exit(1);
+    }
     println!("[config] network      : {}", config.network.name());
     println!("[config] rpc_addr     : {}", config.rpc_addr);
     println!("[config] listen_addr  : {}", config.listen_addr);
@@ -89,12 +135,10 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
     println!("[config] mining_addr  : {}", config.mining_address);
     println!("[config] location     : {}", Config::default_path());
 
+    // Like the reference node, no configuration file is created: every
+    // setting has a default and the file is optional (RPC uses the cookie).
     if !std::path::Path::new(&Config::default_path()).exists() {
-        let _ = config.save_default();
-        println!(
-            "[config] configuration file created at {}",
-            Config::default_path()
-        );
+        println!("[config] no configuration file, using the defaults");
     }
 
     let _ = Block::genesis();
@@ -107,6 +151,10 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
             std::process::exit(1);
         }
     };
+
+    // Only now, with the chain loaded (the database lock is ours), the PID file
+    // is written: a second start that fails on the lock never touches it.
+    write_pid_file();
 
     let peer_registry: PeerRegistry = Arc::new(Mutex::new(Vec::new()));
     let (cmd_tx, cmd_rx) = mpsc::channel::<NetworkCommand>(100);
@@ -139,6 +187,7 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
 
     let chain_for_rpc = chain.clone();
     let cfg_for_rpc = config.clone();
+    let added_nodes_for_net;
     let rpc_registry = peer_registry.clone();
     let (rpc_shutdown, rpc_handle) = {
         let mut server = RpcServer::new(
@@ -149,11 +198,25 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
             selected_network,
         );
         let flag = server.shutdown_flag();
+        added_nodes_for_net = server.added_nodes();
         let handle = tokio::task::spawn_blocking(move || server.listen());
         (flag, handle)
     };
 
-    let net_handle = spawn(net_config, chain.clone(), peer_registry, cmd_rx);
+    // `addnode=` lines of the configuration file fill the list at start.
+    for n in &config.addnode {
+        if let Err(e) = addnode::add(&added_nodes_for_net, n, selected_network.default_port()) {
+            eprintln!("[p2p] addnode={} ignored: {}", n, e);
+        }
+    }
+
+    let net_handle = spawn_with_added_nodes(
+        net_config,
+        chain.clone(),
+        peer_registry,
+        cmd_rx,
+        added_nodes_for_net,
+    );
 
     tokio::spawn(async move {
         match net_handle.await {
@@ -193,19 +256,14 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     println!("[node] shutdown complete");
-}
+    let _ = std::fs::remove_file(xepay::datadir::pid_path());
 
-fn install_detach_signal_handler() {
-    use nix::sys::signal::{self, SigHandler, Signal};
-
-    extern "C" fn handle_sigint(_: i32) {
-        detach_to_background();
-    }
-
-    unsafe {
-        signal::signal(Signal::SIGINT, SigHandler::Handler(handle_sigint))
-            .expect("failed to install SIGINT handler");
-    }
+    // All data is already saved and flushed at this point. Exit right away
+    // instead of letting Rust tear down the runtime and the chain state: that
+    // teardown (dropping the LevelDB handles) ended in an infinite recursion
+    // and aborted the process with "stack overflow" after "shutdown complete".
+    // The OS releases the file handles and locks when the process exits.
+    std::process::exit(0);
 }
 
 fn install_signal_handlers(rpc_shutdown: Arc<AtomicBool>, is_daemon_child: bool) {
@@ -224,6 +282,21 @@ fn install_signal_handlers(rpc_shutdown: Arc<AtomicBool>, is_daemon_child: bool)
             }
             Err(e) => eprintln!("[signal] failed to install SIGHUP handler: {}", e),
         }
+    }
+
+    // Ctrl+C stops the node cleanly, like SIGTERM (in the foreground it is the
+    // normal way to stop it; a node started with -daemon has no terminal).
+    match signal(SignalKind::interrupt()) {
+        Ok(mut sig) => {
+            tokio::spawn(async move {
+                if sig.recv().await.is_some() {
+                    println!();
+                    println!("[signal] SIGINT (Ctrl+C) received. Initiating full shutdown...");
+                    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        Err(e) => eprintln!("[signal] failed to install SIGINT handler: {}", e),
     }
 
     match signal(SignalKind::terminate()) {
@@ -246,18 +319,29 @@ fn detach_to_background() {
     use std::process::Command;
     use std::thread::sleep;
 
+    // A node that already answers on this RPC address: do not start a second one.
+    if let Ok(resp) = rpc::call("getinfo", vec![]) {
+        if resp.ok {
+            eprintln!("error: a node is already running (it answers on the RPC address).");
+            std::process::exit(1);
+        }
+    }
+
     let exe = std::env::current_exe().expect("failed to get current exe");
     let args: Vec<String> = std::env::args().collect();
 
     let mut cmd = Command::new(exe);
     for arg in &args[1..] {
-        if arg != "--daemon-child" {
+        if arg != "--daemon-child" && arg != "-daemon" && arg != "--daemon" {
             cmd.arg(arg);
         }
     }
     cmd.arg("--daemon-child");
 
     let log_path = xepay::datadir::debug_log_path();
+    if let Some(dir) = std::path::Path::new(&log_path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -268,9 +352,23 @@ fn detach_to_background() {
 
     cmd.stdout(log_file);
     cmd.stderr(log_file_clone);
+    cmd.stdin(std::process::Stdio::null());
+
+    // Own session, no controlling terminal: closing the terminal (SIGHUP) or
+    // pressing Ctrl+C in it cannot reach the background node.
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(|_| ())
+                    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
+            });
+        }
+    }
 
     match cmd.spawn() {
-        Ok(child) => {
+        Ok(mut child) => {
             println!("[daemon] spawned background process (PID: {})", child.id());
             println!("[daemon] waiting for the node to be ready...");
 
@@ -279,6 +377,16 @@ fn detach_to_background() {
             let mut ready = false;
 
             while start.elapsed() < timeout {
+                // The background process ended already (for example the data
+                // directory is locked by another node): report it at once.
+                if let Ok(Some(status)) = child.try_wait() {
+                    eprintln!(
+                        "[daemon] error: the node exited at start ({}). See {}",
+                        status,
+                        log_path.display()
+                    );
+                    std::process::exit(1);
+                }
                 if let Ok(resp) = rpc::call("getinfo", vec![]) {
                     if resp.ok {
                         ready = true;
@@ -301,5 +409,21 @@ fn detach_to_background() {
             eprintln!("[daemon] failed to spawn background process: {}", e);
             eprintln!("[daemon] continuing in the foreground.");
         }
+    }
+}
+
+/// Write the PID of this node to the PID file (`-pid=`, default `xepayd.pid`
+/// in the data directory). It is removed again at a clean shutdown.
+fn write_pid_file() {
+    let path = xepay::datadir::pid_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, format!("{}\n", std::process::id())) {
+        eprintln!(
+            "[node] warning: cannot write the PID file {}: {}",
+            path.display(),
+            e
+        );
     }
 }

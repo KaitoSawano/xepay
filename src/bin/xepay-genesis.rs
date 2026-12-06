@@ -90,6 +90,20 @@ fn main() {
             );
         }
     }
+    println!();
+    println!("  Derived header roots (shared by all networks; pin them as well):");
+    println!(
+        "  pub const EXPECTED_GENESIS_TRANSACTION_ROOT: &str = \"{}\";",
+        b.transaction_root
+    );
+    println!(
+        "  pub const EXPECTED_GENESIS_RECEIPT_ROOT: &str = \"{}\";",
+        b.receipt_root
+    );
+    println!(
+        "  pub const EXPECTED_GENESIS_STATE_ROOT: &str = \"{}\";",
+        b.state_root
+    );
     println!("============================================================");
     println!();
 }

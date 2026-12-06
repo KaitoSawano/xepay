@@ -10,6 +10,7 @@ fn acc(balance: u64) -> Account {
         immature_rewards: BTreeMap::new(),
         code: Vec::new(),
         storage: BTreeMap::new(),
+        auth_hash: Vec::new(),
     }
 }
 
@@ -61,7 +62,11 @@ fn rollback_restores_root_and_deletes_new_accounts() {
     db.commit_block(2, "h2", &r2).unwrap();
     assert_ne!(r1, r2);
 
-    let tip = StateTip { height: 1, hash: "h1".into(), state_root: r1.clone() };
+    let tip = StateTip {
+        height: 1,
+        hash: "h1".into(),
+        state_root: r1.clone(),
+    };
     assert!(db.rollback_block(2, &tip).unwrap());
     assert_eq!(db.state_root(), r1);
     assert!(db.get_account("carol").unwrap().is_none());
@@ -78,7 +83,8 @@ fn reopen_rebuilds_same_root() {
         let mut db = StateDB::open(&path).unwrap();
         db.begin_block().unwrap();
         for i in 0..40u64 {
-            db.update_account(&format!("addr{}", i), &acc(i + 1)).unwrap();
+            db.update_account(&format!("addr{}", i), &acc(i + 1))
+                .unwrap();
         }
         root = db.pending_root().unwrap();
         db.commit_block(1, "h1", &root).unwrap();
@@ -156,7 +162,11 @@ fn pubkey_registry_is_atomic_and_part_of_the_root() {
     db.abort_block();
 
     // Rolling the block back removes the registration again.
-    let tip = StateTip { height: 0, hash: "g".into(), state_root: r0.clone() };
+    let tip = StateTip {
+        height: 0,
+        hash: "g".into(),
+        state_root: r0.clone(),
+    };
     assert!(db.rollback_block(1, &tip).unwrap());
     assert!(db.get_pubkey("alice").is_none());
     assert_eq!(db.state_root(), r0);
