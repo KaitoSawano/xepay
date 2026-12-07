@@ -35,4 +35,4 @@ cargo run --release --bin xepay-genesis -- -testnet
 cargo run --release --bin xepay-genesis -- -regtest
 ```
 
-All values must be identical.
+All values must be identical. The current values are listed in `docs/GENESIS_AND_RULES.md`, section 8.

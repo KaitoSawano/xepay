@@ -1,4 +1,4 @@
-# XEPAY Wallet Guide
+# XEPAY CHAIN Wallet Guide
 
 The wallet file is `wallet.dat` in the data directory of the network. It holds
 Ed25519 keys. The wallet stores one 32-byte master seed per address; key number `i` is derived from it (key number = transaction nonce). There is no HD wallet: the
@@ -21,8 +21,8 @@ key chain of one seed is the only derivation scheme.
 - `./xepay sendtoaddress 5 "<to_address>"` selects the source address and the fee.
   The fee is 0.01 XEPC by default and is raised automatically while the mempool is congested
   (`./xepay estimatefee`).
-- The first transaction of an address includes its public key (about 5.4 KB); later
-  transactions are about 3.4 KB because the key is already registered on chain.
+- Every transaction carries its own 32-byte public key (the key changes after each
+  transaction), so a typical transfer is about 300 bytes.
 
 ## Encryption
 

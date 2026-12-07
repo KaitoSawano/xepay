@@ -1,3 +1,5 @@
+# XEPAY CHAIN
+
 > A fast-block Layer-1 payment network written in Rust.
 > **Ed25519** signatures with auto key-rotation, **SHA3-256** hashing, **Xephash** memory-hard proof of work.
 > **15-second target block time**, difficulty retargeted every 10 hours, **uncle blocks** rewarded out of the block subsidy (they create no coins beyond the subsidy, so the 780,000,000 XEPC cap holds).
@@ -15,7 +17,7 @@
 It uses an account-based ledger, a Merkle Patricia Trie state root, LevelDB storage and a
 headers-first peer-to-peer protocol. It focuses on one job: fast, verifiable value transfer.
 
-* **Light, quantum-aware signatures:** every transaction is signed with Ed25519 (32-byte key, 64-byte signature). Auto key-rotation makes each public key single-use: a transaction announces the hash of the NEXT key, so a key is only exposed while it is being spent. The scheme is prepared for a Falcon-512 hard fork (`docs/FALCON_HARDFORK.md`).
+* **Light, quantum-aware signatures:** every transaction is signed with Ed25519 (32-byte key, 64-byte signature). Auto key-rotation makes each public key single-use: a transaction announces the hash of the NEXT key, so a key is only exposed while it is being spent. A Falcon-512 upgrade path is prepared in the stand-alone `core` crate (`docs/FALCON_HARDFORK.md`); the node itself does not use it yet.
 * **Memory-hard proof of work:** Xephash (SHA3-256 based) keeps verification light (a few milliseconds) while mining depends on memory bandwidth. See `docs/XEPHASH.md`.
 * **Verifiable by construction:** every block commits to its parent, to its transactions and to the full state (state root); nodes verify everything from genesis.
 * **Safe by design:** atomic state commits, crash recovery, overflow-checked arithmetic, a per-block money-conservation check and hard-coded checkpoints.
@@ -29,7 +31,7 @@ headers-first peer-to-peer protocol. It focuses on one job: fast, verifiable val
 | Initial block reward | 15 XEPC, reduced by 10% every 5,200,000 blocks (about 2.47 years) |
 | Block time | 15 seconds |
 | Difficulty retarget | every 10 hours (2,400 blocks), limited to 0.25x .. 4x per window |
-| Block limit | 1,000 transactions |
+| Block limit | 1,000 transactions (a typical transfer is about 300 bytes) |
 | Coinbase maturity | 100 blocks |
 | Default fee | 0.01 XEPC |
 
@@ -71,13 +73,17 @@ XEPC_MINE_FOR="<address>" ./xepay-miner   # stand-alone miner (all CPU cores)
 
 | Document | Content |
 |---|---|
+| `docs/whitepaper/whitepaper.pdf` | the XEPAY CHAIN whitepaper (12 pages) |
 | `docs/SPECIFICATION.md` | all parameters: supply, emission, fees, networks, P2P |
 | `docs/CONSENSUS.md` | block validity rules, difficulty, state root |
 | `docs/XEPHASH.md` | the proof-of-work algorithm and the `xephash` tool |
 | `docs/CHECKPOINTS.md` | how checkpoints work and how to add them |
-| `docs/GENESIS_AND_RULES.md` | immutable genesis, rule schedule and upgrade process |
-| `docs/ARCHITECTURE.md`, `docs/P2P_NETWORK.md`, `docs/SECURITY.md` | design and threat model |
+| `docs/GENESIS_AND_RULES.md` | immutable genesis, current pinned values, rule schedule and upgrade process |
+| `docs/SOFT_FORK_ANNOUNCEMENT.md` | template and checklist for a rule change |
+| `docs/HARD_FORK_ED25519.md`, `docs/KEY_ROTATION.md`, `docs/FALCON_HARDFORK.md` | signatures, key rotation and the Falcon-512 upgrade path |
+| `docs/ARCHITECTURE.md`, `docs/P2P_NETWORK.md`, `docs/SECURITY.md`, `docs/SECURITY_AUDIT.md` | design, threat model and audit notes |
 | `docs/RPC_API.md`, `docs/WALLET.md`, `docs/GETTING_STARTED.md` | usage |
+| `docs/release-history/` | release notes |
 
 ## License
 

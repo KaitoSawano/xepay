@@ -1,8 +1,8 @@
-# XEPAY Security Policy
+# XEPAY CHAIN Security Policy
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in XEPAY, please do not open a public issue. Contact the maintainers directly.
+If you discover a security vulnerability in XEPAY CHAIN, please do not open a public issue. Contact the maintainers directly.
 
 ## Best Practices
 
@@ -25,7 +25,8 @@ If you discover a security vulnerability in XEPAY, please do not open a public i
 | Spam | fee market, relay fee floor, mempool caps, per-peer message rate limits |
 | Mempool overdraft (queueing more transfers than the balance can pay) | the mempool counts the amount + fee of a sender's pending transactions together with each new one; the wallet picks a source address by its spendable balance |
 | Mempool flooding by one account | at most 25 unconfirmed transactions per sender (`MAX_PENDING_TXS_PER_SENDER`); entries a new block made unusable are removed (`prune_mempool_after_block`), also when the node starts |
-| Quantum computers | Ed25519 with single-use keys (auto key-rotation), SHA3-256 hashes, Falcon-512 upgrade path |
+| Quantum computers | Ed25519 with single-use keys (auto key-rotation), SHA3-256 hashes. A Falcon-512 upgrade path is prepared in the stand-alone `core` crate; the node does not use it yet |
+| Timestamp manipulation | a block may be at most 10 minutes ahead of the local clock, never earlier than its parent, and the retarget uses the median time past |
 
 ## Cryptography
 

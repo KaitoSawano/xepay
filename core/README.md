@@ -1,6 +1,6 @@
 # xepay-core
 
-Ed25519 account/consensus core of XEPAY: auto key-rotation (`next_auth_hash`),
+Ed25519 account/consensus core of XEPAY CHAIN: auto key-rotation (`next_auth_hash`),
 commit-reveal mempool, deterministic binary codec, PoW block validation, and a
 wallet that can recover its key index. Prepared for a Falcon-512 hard fork
 (see `../docs/FALCON_HARDFORK.md`).
@@ -10,6 +10,7 @@ wallet that can recover its key index. Prepared for a Falcon-512 hard fork
 | File | Content |
 |---|---|
 | `src/util.rs` | `xephash`, `ct_eq_32`, `secure_zero`, hex, Merkle tree |
+| `src/params.rs` | `ConsensusParams` (chain id, reward, limits, Falcon activation height) |
 | `src/error.rs` | `ConsensusError`, `BlockError`, `WalletError` (manual `Display` / `Error`) |
 | `src/codec.rs` | big-endian `Writer` / `Reader`, `u16` length prefixes, trailing-byte check |
 | `src/types.rs` | `AccountState`, `TxCore`, `TxWitness`, `Transaction`, address helpers |
@@ -29,7 +30,7 @@ cargo tree -p xepay-core -e normal     # only ed25519-dalek and its own dependen
 cargo clippy -p xepay-core             # enforces no unwrap / expect / indexing / panic
 ```
 
-The first build needs network access once (new dependency, `Cargo.lock` changes).
+The workspace `Cargo.lock` pins `ed25519-dalek`; build with `--locked` to keep it unchanged.
 
 ## Decisions you should know about
 
@@ -53,8 +54,8 @@ The first build needs network access once (new dependency, `Cargo.lock` changes)
 
 ## Status
 
-* Written and reviewed by hand, **not yet compiled or executed** (the authoring
-  environment had no Rust toolchain). Run `cargo test -p xepay-core` first.
+* `cargo test -p xepay-core` runs 37 unit tests (`src/tests.rs`); they passed in the
+  maintainer's last full run of `cargo test`, `cargo clippy` and `cargo fmt`.
 * `xepay-core` is deliberately NOT a dependency of the `xepay` node crate yet, so
   a compile problem in the core cannot break the working node.
 * Node migration (String addresses -> `[u8; 33]`, `u64` -> `u128`,

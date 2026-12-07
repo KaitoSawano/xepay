@@ -1,6 +1,6 @@
 # Xephash v1
 
-Memory-hard proof of work of XEPAY. It keeps SHA3-256 as the only hash and
+Memory-hard proof of work of XEPAY CHAIN. It keeps SHA3-256 as the only hash and
 adds an epoch cache and a dataset (cache -> dataset -> 64 random page reads).
 
 ## Function
@@ -18,7 +18,13 @@ adds an epoch cache and a dataset (cache -> dataset -> 64 random page reads).
 * The block is valid when `result <= target` (big-endian compare).
 
 Verification uses only the cache (light mode, about 1-3 ms). Miners build the
-full dataset (Main: 128 MiB) once per epoch.
+full dataset once per epoch. Parameters per network (`Params`):
+
+| Network | Cache | Dataset | Epoch length |
+|---|---|---|---|
+| Main | 4 MiB | 128 MiB | 30,000 blocks |
+| Test | 512 KiB | 8 MiB | 30,000 blocks |
+| Regtest | 8 KiB | 128 KiB | 100 blocks |
 
 ## Integration
 
@@ -29,11 +35,12 @@ full dataset (Main: 128 MiB) once per epoch.
   `rules::xephash_activation_height()`; the dataset is built on first use.
 * **Validation:** `validation::rule_block_pow` (and the header-only and chain
   checks) call `pow::block_meets_pow`, which verifies Xephash from the activation.
-* **Difficulty:** the first Xephash block uses `rules::xephash_start_nbits()`,
-  later blocks retarget as before. `adjust_difficulty` recomputes `nbits`
+* **Difficulty:** the first Xephash block uses `rules::xephash_start_nbits()` (the genesis
+  `nbits` of the network), later blocks retarget every 2,400 blocks. `adjust_difficulty` recomputes `nbits`
   from the chain, so it is also correct after a restart or a reorg.
-* **Hard fork:** set `XEPHASH_ACTIVATION_MAIN` above the current tip and make
-  every node upgrade before that height. Tune `xephash_start_nbits()` first.
+* **Activation:** `XEPHASH_ACTIVATION_MAIN` (60,000), `_TEST` and `_REGTEST` (100). Before the
+  mainnet launch set it above the tip plus a safety margin and make every node upgrade before that
+  height.
 
 Parameters live in `crypto/src/xephash.rs` (`Params::MAIN`, `TEST`, `REGTEST`).
 

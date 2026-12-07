@@ -1,4 +1,4 @@
-# XEPAY Specification
+# XEPAY CHAIN Specification
 
 This document is the authoritative description of the protocol as implemented in
 this repository. Every number below is taken from the source code
@@ -10,7 +10,7 @@ is right and this document has a bug.
 
 | Item | Value |
 |---|---|
-| Name / symbol | XEPAY / XEPC |
+| Name / symbol | XEPAY CHAIN / XEPC (the code identifier `COIN_NAME` is `XEPAY`) |
 | Smallest unit | Aldian (ALD) |
 | Decimals | 8 (1 XEPC = 100,000,000 ALD) |
 | Software version | 0.1.0 (Rust 1.75+, edition 2021) |
@@ -28,7 +28,7 @@ is right and this document has a bug.
 | Reward schedule | multiplied by 9/10 every era (a 10% reduction, not a halving) |
 | Era length | 5,200,000 blocks (about 2.47 years at 15 s per block) |
 | Rounding | integer arithmetic; the reward is rounded down at every era step |
-| Eras with a non-zero reward | 185 (the last era pays 1 ALD per block); there is no limit on the number of eras, the reward reaches 0 by itself |
+| Eras with a non-zero reward | 185 (eras 0 to 184; the last era pays 1 ALD per block); there is no limit on the number of eras, the reward reaches 0 by itself |
 | Total emission (exact, computed from the reward function) | 779,999,957.88 XEPC |
 | Genesis block reward | 15 XEPC (the genesis block is block 0 of era 0) |
 | Uncle rewards | part of the subsidy, not extra coins: `subsidy / 32` per uncle (at most 2 per block), paid out of the including block's subsidy (see section 6b) |
@@ -53,6 +53,10 @@ Emission milestones (computed from the exact reward function; 15 s blocks):
 | 184 | 0.00000001 XEPC (1 ALD) | last non-zero era | ~457 |
 
 Daily emission in era 0: 5,760 blocks x 15 XEPC = 86,400 XEPC per day.
+
+![Reward per era](images/xepay-halving-chart.png)
+
+![Maximum supply and emission](images/xepay-supply-chart.png)
 `xepay getsupplyinfo` reports the live values (max, circulating, remaining,
 percent mined, current era, remaining blocks).
 
@@ -62,9 +66,9 @@ percent mined, current era, remaining blocks).
 |---|---|
 | Target block time | 15 seconds |
 | Block version | 1 |
-| Maximum transactions per block | 1,000 (about 5.4 MB with first-spend transactions, about 3.5 MB once keys are registered) |
+| Maximum transactions per block | 1,000 (`MAX_TX_PER_BLOCK`, a rule parameter). A typical transfer is about 300 bytes (`TYPICAL_TX_SIZE_BYTES`); the note, at most 4,096 bytes, is the main variable part |
 | Coinbase maturity | 100 blocks (about 25 minutes) |
-| Future time limit | a block more than 2 hours in the future is rejected |
+| Future time limit | a block more than 10 minutes (600 s, `MAX_FUTURE_BLOCK_TIME_SECS`, a rule parameter) ahead of the local clock is rejected |
 | Block files | Bincode, rolled over at 128 MiB |
 | Undo data kept | last 1,000 blocks |
 
@@ -76,10 +80,10 @@ percent mined, current era, remaining blocks).
 | Maximum note length | 4,096 bytes |
 | On-chain message | prefix `[MSG]`, at most 512 bytes, sent as a self-transfer of exactly 1 ALD |
 | Self-transfer | rejected, except the on-chain message above |
-| Typical transaction size | about 5.4 KB for the first spend of an address (carries the public key); about 3.4 KB afterwards |
+| Typical transaction size | about 300 bytes: every transaction carries its own 32-byte public key, its 64-byte signature and the 20-byte `next_auth_hash` (the key changes after each transaction, so it cannot be looked up) |
 | Default wallet fee | **0.01 XEPC** (1,000,000 ALD) |
 | Minimum relay fee | 1 ALD per byte, raised to 2 / 5 / 10 ALD per byte when the mempool is 50% / 75% / 90% full |
-| Mempool | at most 300 MiB and 20,000 transactions (20 blocks of backlog), entries expire after 14 days |
+| Mempool | at most 300 MiB and 20,000 transactions (20 blocks of backlog), at most 25 unconfirmed transactions per sender, entries expire after 14 days |
 | Fee market | blocks take the highest fee rate first; when the mempool holds more than one block, `estimatefee` and the wallet raise the suggested fee above 0.01 XEPC; a full mempool evicts the cheapest transaction only for a clearly higher-paying one |
 | Replace-by-fee | allowed with at least a 10% higher fee rate |
 
@@ -91,14 +95,14 @@ percent mined, current era, remaining blocks).
 | Testnet | 0x6f | `xtes` |
 | Regtest | 0x6f | `xreg` |
 
-An address is derived from the SHA3-256 hash of the Ed25519 public key number 0 and never changes. The hash of the key that signs the next transaction is stored in the account (`auth_hash`).
+An address is derived from `SHA3-256(public key || "addr")[..20]` of the Ed25519 public key number 0 and never changes. The hash of the key that signs the next transaction is stored in the account (`auth_hash`).
 
 ## 6. Proof of work and difficulty
 
 * **Before the Xephash activation height:** the block hash (SHA3-256 of the header) must be at most the target.
 * **From `XEPHASH_ACTIVATION_*`:** Xephash v1 (memory-hard, see `XEPHASH.md`). Mainnet cache 4 MiB, dataset 128 MiB, epoch 30,000 blocks.
-* **Difficulty before the activation:** the legacy schedule (interval 69,120 blocks).
-* **Difficulty from the activation:** it restarts at a fixed value and is retargeted every **10 hours = 2,400 blocks**; the change is clamped to 0.25x .. 4x per window and never easier than the proof-of-work limit.
+* **Difficulty:** retargeted every **10 hours = 2,400 blocks** (`DIFFICULTY_ADJUST_INTERVAL`, a rule parameter; regtest never retargets). The change is clamped to 0.25x .. 4x per window and never easier than the proof-of-work limit.
+* **At the Xephash activation:** the difficulty restarts at the genesis `nbits` of the network and the 2,400-block window is counted from the activation block.
 * Compact `nbits` format; genesis `nbits` 0x1e0ffff0 (mainnet and testnet; proof-of-work limit `00000fff…f`, 5 leading zero hex digits), 0x207fffff (regtest).
 
 ## 6b. Uncle blocks
@@ -117,20 +121,22 @@ A block that lost the race for a height (a stale block) can be included by a lat
 * **The uncle reward is taken out of the subsidy of the including block.** The including miner receives `subsidy - uncle rewards + fees`, each uncle miner receives `subsidy / 32`. A block therefore never creates more than its subsidy, so the total supply can never exceed the schedule total (779,999,957.88 XEPC) and the cap of 780,000,000 XEPC is never reached by uncles. Including an uncle costs the including miner 1/32 of the subsidy; there is no extra nephew bonus, because that would create money above the subsidy.
 * Error codes: E070 (count / not allowed), E071 (commitment), E072 (distance), E073 (not bare), E074 (hash), E075 (proof of work), E076 (duplicate), E077 (not a child of an ancestor), E078 (on the chain / wrong difficulty), E079 (already included).
 
-## 7. State root and public key registry
+## 7. State root
 
 From `STATE_ROOT_ACTIVATION_*` every header carries `state_root`, the root of a
-hexary Merkle Patricia Trie over all accounts and registered public keys
-(SHA3-256, RLP-encoded nodes). A block whose declared root differs from the
+hexary Merkle Patricia Trie over all accounts (SHA3-256, RLP-encoded nodes; an
+account holds balance, nonce and `auth_hash`). From the same height it also carries
+`transaction_root` and `receipt_root`. A block whose declared root differs from the
 computed one is rejected. State changes are written atomically (accounts, undo
-data and tip marker in one synced write). From the same height a transaction may
-omit its public key when the sender's key is already registered.
+data and tip marker in one synced write; undo data is kept for the last 1,000 blocks).
+The public key registry is disabled (`pubkey_registry_active` is always false):
+with auto key-rotation every transaction carries its own public key.
 
 ## 8. Activation heights (hard fork)
 
 | Feature | Mainnet | Testnet | Regtest |
 |---|---|---|---|
-| State root + key registry | 50,000 | 1 | 1 |
+| State root, header roots and uncles | 50,000 | 1 | 1 |
 | Xephash + 10 hour retarget | 60,000 | 100 | 100 |
 
 The mainnet values are placeholders: set them above the current tip plus a safety
@@ -138,9 +144,12 @@ margin before the release, and make every node upgrade before that height.
 
 ## 8b. Rule schedule
 
-Rule parameters (`MAX_TX_PER_BLOCK`, `COINBASE_MATURITY`, `MAX_NOTE_LEN`, `BLOCK_VERSION`) are the base
-rules from block 1. They change only through `RuleEra` entries (activation height) in
-`src/consensus/rules.rs`; the schedules are empty today. They never influence the genesis block.
+Rule parameters (`MAX_TX_PER_BLOCK`, `COINBASE_MATURITY`, `MAX_NOTE_LEN`, `MAX_MESSAGE_LEN`,
+`MIN_MESSAGE_AMOUNT`, `BLOCK_VERSION`, `SUBSIDY_HALVING_INTERVAL`, `MAX_UNCLES_PER_BLOCK`,
+`MAX_UNCLE_DEPTH`, `DIFFICULTY_ADJUST_INTERVAL`, `POW_TARGET_SPACING_SECS`,
+`MAX_FUTURE_BLOCK_TIME_SECS`, ...) are the base rules from block 1. They change only through
+`RuleEra` entries (activation height) in `src/consensus/rules.rs`; the schedules are empty today.
+They never influence the genesis block.
 
 ## 9. Checkpoints
 
@@ -156,13 +165,13 @@ filled from a synced node with `xepay generatecheckpoints`.
 | Testnet | `-testnet` | 12255 | 12254 | `XTES` (58544553) | `~/.xepay-testnet` |
 | Regtest | `-regtest` | 18444 | 18443 | `XREG` (58524547) | `~/.xepay-regtest` |
 
-Genesis (message `ID Today 01/Des/2026 Aldianokto, Chaos in the Treasury, Order in the Code`; Ed25519 signatures, see `docs/HARD_FORK_ED25519.md`, and once more for the separation of genesis and rule parameters, see `docs/GENESIS_AND_RULES.md`):
+Genesis (message `ID Today 01/Des/2026 Aldianokto, Chaos in the Treasury, Order in the Code`, secret `Freedom Beyond Banks`; Ed25519 signatures, see `docs/HARD_FORK_ED25519.md`; for the separation of genesis and rule parameters and the other pinned values, see `docs/GENESIS_AND_RULES.md`):
 
-| Network | Timestamp (UTC) | Hash |
-|---|---|---|
-| Mainnet | 2026-12-01 10:00:00 | `000006e34dc33f864ed6dbfd86cdddda9dceef7e38455f1441b050418a969dfd` |
-| Testnet | 2026-12-01 11:00:00 | `0000057891d534dd93cd1d2f533dcd6d91d4d05b88f390ea61f96b53c5447960` |
-| Regtest | 2026-12-01 12:00:00 | `044c66a10eaf6b71a2d5dc68b263be9c10e537f6733fd8fbfe3aeec771a9d946` |
+| Network | Timestamp (UTC) | Nonce | Hash |
+|---|---|---|---|
+| Mainnet | 2026-12-01 10:00:00 | 1048145 | `000006e34dc33f864ed6dbfd86cdddda9dceef7e38455f1441b050418a969dfd` |
+| Testnet | 2026-12-01 11:00:00 | 1058633 | `0000057891d534dd93cd1d2f533dcd6d91d4d05b88f390ea61f96b53c5447960` |
+| Regtest | 2026-12-01 12:00:00 | 2 | `044c66a10eaf6b71a2d5dc68b263be9c10e537f6733fd8fbfe3aeec771a9d946` |
 
 The genesis block is immutable and depends on genesis parameters only (see
 `GENESIS_AND_RULES.md`). The node mines it at start and refuses to run if it does not
@@ -174,10 +183,10 @@ reproduce these hashes. `xepay getgenesishash` prints the active one.
 |---|---|
 | Frame header | magic (4) + command (12) + payload length (4) + checksum (4) |
 | Maximum payload | 32 MiB |
-| Protocol version | 1 |
+| Protocol version | 2 (a peer with a lower version is refused at the handshake) |
 | Maximum peers / outbound | 32 / 8 |
 | Headers per `headers` message | 2,000 |
-| Blocks in flight per peer | 16 |
+| Blocks in flight per peer | 16 (1,024 in total) |
 | Maximum `inv` items / `addr` items | 50,000 / 1,000 |
 | Block sync | headers first: `getheaders` / `headers` / `getdata` / `block` |
 | New block announcement | `sendheaders` peers get a `headers` message (from the state root activation height), others get `inv` |

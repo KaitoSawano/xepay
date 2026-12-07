@@ -1,8 +1,10 @@
 # Falcon-512 hard fork guide (`algo_id = 0x02`)
 
-This guide shows where to plug Falcon-512 / FN-DSA into the node (`src/ed25519/`) at a future
-hard fork **without touching balances or the addresses of existing `0x01`
-accounts**.
+This guide shows where to plug Falcon-512 / FN-DSA into the stand-alone `xepay-core` crate
+(`core/src/`) at a future hard fork **without touching balances or the addresses of existing `0x01`
+accounts**. The node (`src/ed25519/`) uses Ed25519 only and is not wired to `xepay-core` yet
+(see `core/README.md`); the node needs the same migration in stages when the core is adopted.
+File names below are relative to `core/src/`.
 
 ## Why existing accounts are not affected
 
@@ -96,7 +98,7 @@ migration window.
 ## Step 6: size and fee policy
 
 A Falcon-512 transaction is about 1.7 KB (146 bytes of core + 897 + 666 +
-prefixes) against about 250 bytes for Ed25519. Review `min_fee`,
+prefixes) against about 300 bytes for an Ed25519 transaction of the node. Review `min_fee`,
 `max_txs_per_block` and the P2P message limits before activation.
 
 ## Tests to add at fork time

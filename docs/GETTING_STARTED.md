@@ -1,6 +1,6 @@
-# Getting Started with XEPAY
+# Getting Started with XEPAY CHAIN
 
-This guide will help you build, configure, and run an XEPAY node from source.
+This guide will help you build, configure, and run an XEPAY CHAIN node from source.
 
 ## 1. Prerequisites
 

@@ -1,7 +1,9 @@
 # Genesis, Rules and Upgrades
 
+![Genesis parameters and rule parameters](images/xepay-rule-changes.png)
+
 The chain is a sequence of blocks, each pointing to the previous one, and the foundation is
-block 0. The foundation must never move. XEPAY therefore separates two kinds of parameters:
+block 0. The foundation must never move. XEPAY CHAIN therefore separates two kinds of parameters:
 **fatal (genesis) parameters** and **rule parameters**.
 
 | | Fatal (genesis) parameters | Rule parameters |
@@ -48,7 +50,8 @@ are isolated.
 ## 2. Rule parameters
 
 `MAX_TX_PER_BLOCK`, `COINBASE_MATURITY`, `MAX_NOTE_LEN`, `MAX_MESSAGE_LEN`, `MIN_MESSAGE_AMOUNT`,
-`MAX_INPUTS_PER_TX`, `MAX_OUTPUTS_PER_TX`, `BLOCK_VERSION`, `ZERO_HASH`, `MINER_CONFIRMATION_WINDOW`, `MAX_UNCLES_PER_BLOCK`, `MAX_UNCLE_DEPTH`, the soft fork
+`MAX_INPUTS_PER_TX`, `MAX_OUTPUTS_PER_TX`, `BLOCK_VERSION`, `ZERO_HASH`, `MINER_CONFIRMATION_WINDOW`, `MAX_UNCLES_PER_BLOCK`, `MAX_UNCLE_DEPTH`,
+`DIFFICULTY_ADJUST_INTERVAL`, `POW_TARGET_SPACING_SECS`, `MAX_FUTURE_BLOCK_TIME_SECS`, the soft fork
 deployments (`softfork_fingerprint`) and `SUBSIDY_HALVING_INTERVAL`.
 
 They never enter the genesis hash, nor `consensus_fingerprint_for()`. They are covered by the separate
@@ -114,8 +117,8 @@ changes, and the old checkpoints point to hashes that do not exist:
 
 * `xepay-genesis` mines the genesis of a network and prints the constants to pin (hash, merkle root, nonce and the
   derived roots). Only for a deliberate new network.
-* `contrib/genesis_check.py` re-implements the genesis in Python. It first reproduces the constants pinned before
-  the separation (proof that the model is exact) and then mines the current genesis.
+* `contrib/genesis_check.py` re-implements the genesis in Python, independently of the node code, and mines the
+  current genesis: run `python3 contrib/genesis_check.py` and compare its output with `src/consensus/genesis.rs`.
 * `getblockchaininfo` shows both `consensus_fingerprint` (fatal parameters) and `rules_fingerprint` (rules).
 
 ## 7. Tests that guard this
@@ -133,3 +136,27 @@ changes, and the old checkpoints point to hashes that do not exist:
 * the genesis validation checks the header roots; later blocks carry and hash the roots from the activation height;
 * a modified genesis gives a different chain, and checkpoints of the old chain never crash: `verify` is `false`,
   `rule_block_checkpoint_in` rejects, `locked_height` / `reorg_allowed` never panic.
+
+## 8. Current pinned values
+
+Source: `src/consensus/genesis.rs`. All three networks share the message, the secret and the roots below; the
+timestamp, the nonce and the hash differ per network.
+
+| Item | Value |
+|---|---|
+| Message (`GENESIS_MESSAGE`) | `ID Today 01/Des/2026 Aldianokto, Chaos in the Treasury, Order in the Code` |
+| Secret (`GENESIS_SECRET`) | `Freedom Beyond Banks` |
+| Merkle root | `15e887f76313a3b63e5fde901187ebd29576feb46d014bf9002ca0d99ae0094e` |
+| Transaction root | `38db050fdf217b44f0509b6170e4b8549800e18202d447044c62921bd130b372` |
+| Receipt root | `a6f008da068cd8ce979386bb999f3309eb67318dfa068ac1af0fd7045c6b1813` |
+| State root | `9b23e71999d11b93327b23ba0bc419187b54462197f1be9407c9f17db1132f36` |
+
+| Network | Timestamp (ms) | `nbits` | Nonce | Hash |
+|---|---|---|---|---|
+| Mainnet | 1796119200000 | `0x1e0ffff0` | 1048145 | `000006e34dc33f864ed6dbfd86cdddda9dceef7e38455f1441b050418a969dfd` |
+| Testnet | 1796122800000 | `0x1e0ffff0` | 1058633 | `0000057891d534dd93cd1d2f533dcd6d91d4d05b88f390ea61f96b53c5447960` |
+| Regtest | 1796126400000 | `0x207fffff` | 2 | `044c66a10eaf6b71a2d5dc68b263be9c10e537f6733fd8fbfe3aeec771a9d946` |
+
+The message, the secret and the roots changed together: the transaction root and the receipt root are hashed
+from the transaction ids, which contain the message and the secret. A change of the message therefore means a
+new nonce, a new hash and new roots on every network (a new network, see section 1).

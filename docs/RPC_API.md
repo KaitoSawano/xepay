@@ -1,4 +1,4 @@
-# XEPAY RPC API Reference
+# XEPAY CHAIN RPC API Reference
 
 JSON-RPC over HTTP. Authentication uses the cookie file of the network
 (`~/.xepay/.cookie`, `~/.xepay-testnet/.cookie`, `~/.xepay-regtest/.cookie`),
@@ -22,7 +22,7 @@ Limits of the RPC server (they protect the node, no method or response changes):
 
 - `getinfo`: general node information.
 - `getsupplyinfo`: maximum, circulating and remaining supply, percent mined, current era, estimated remaining blocks.
-- `getblockchaininfo`: chain state, active proof-of-work algorithm, retarget interval (2,400 blocks = 10 hours), activation heights and checkpoint count.
+- `getblockchaininfo`: chain state, active proof-of-work algorithm, retarget interval (2,400 blocks = 10 hours), activation heights, checkpoint count, `consensus_fingerprint` (genesis parameters) and `rules_fingerprint` (rule parameters).
 - `getblockcount`, `getbestblockhash`, `getdifficulty`, `getchaintips`.
 - `getblockhash <height>`, `getblock <hash>`, `getblockheader <hash>`.
 - `getgenesishash`, `getgenesis`.

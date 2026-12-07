@@ -1,6 +1,6 @@
-# XEPAY P2P Network
+# XEPAY CHAIN P2P Network
 
-The XEPAY peer-to-peer network uses raw TCP with a custom framing protocol.
+The XEPAY CHAIN peer-to-peer network uses raw TCP with a custom framing protocol.
 
 ## Message Framing
 
@@ -12,7 +12,7 @@ Each message has a header containing:
 
 ## Handshake
 
-When two nodes connect, they exchange `version` and `verack` messages to establish compatibility and share their current chain height.
+When two nodes connect, they exchange `version` and `verack` messages to establish compatibility and share their current chain height. The protocol version is 2; a peer that announces a lower version is refused.
 
 ## Anti-Eclipse Mechanisms
 

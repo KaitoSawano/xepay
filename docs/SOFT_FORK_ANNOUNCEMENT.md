@@ -13,7 +13,7 @@ a soft fork: it is a new network and is out of scope here (see `docs/GENESIS_AND
 
 ## Announcement template
 
-> **XEPAY soft fork: `<parameter>` changes from `<old>` to `<new>`**
+> **XEPAY CHAIN soft fork: `<parameter>` changes from `<old>` to `<new>`**
 >
 > * **What:** `<one sentence>`.
 > * **Why:** `<reason>`.

@@ -1,66 +1,65 @@
-# Audit Keamanan Xepay (block palsu & node crash)
+# XEPAY CHAIN Security Audit Notes (fake blocks and node crashes)
 
-Audit manual (tanpa kompilasi). Jalankan `cargo test` sebelum rilis.
+Manual audit (no compilation by the auditor). Run `cargo test` before every release.
 
-## Sudah diperbaiki di kode
+## Fixed in the code
 
-| # | Berkas | Masalah | Dampak | Perbaikan |
-|---|--------|---------|--------|-----------|
-| 1 | `src/p2p/sync.rs` `handle_reorg` | Block pada jalur reorg RPC `submitblock` tidak diperiksa PoW, hash, merkle, reward, nbits, chainwork | Block palsu dengan `chainwork` besar bisa memutar balik rantai | Panggil `validate_block_structural` sebelum rollback |
-| 2 | `src/blockchain.rs` `add_transaction` | RBF menghapus tx lama SEBELUM tx pengganti divalidasi | Siapa pun bisa menghapus tx pending orang lain dengan tx palsu (tanpa tanda tangan) berfee lebih tinggi | Tx lama dikembalikan bila validasi gagal |
-| 3 | `src/blockchain.rs` `add_transaction` | Tx COINBASE/GENESIS lolos `validate_transaction` | Mempool tercemar | Tolak tx spesial; tolak nonce lama lebih awal (hemat CPU) |
-| 4 | `src/validation.rs` overlay | Saldo penerima memakai `balance_of` (termasuk coinbase belum matang) | Block lolos validasi lalu gagal saat apply | Pakai `mature_balance_at` |
-| 5 | `src/validation.rs` | `output_script` ada di txid tetapi tidak ditandatangani | Malleability txid, bloat data | Aturan baru E013: harus kosong |
-| 6 | `src/validation.rs` header | nbits header tidak dibatasi `pow_limit` | Header murah palsu | Tambah cek batas |
-| 7 | `src/p2p/message.rs` | String dari jaringan tanpa batas (hingga 32 MB); header boleh membawa transaksi | Boros memori/CPU | Batas 1024 byte; tolak header berisi tx |
-| 8 | `src/p2p/network.rs` | Locator `getheaders` hingga 5000 x scan seluruh rantai | CPU DoS | Maksimal 101 locator |
-| 9 | `src/p2p/sync.rs` | Block sisi cabang tidak cek format `state_root` | Konsistensi | Tambah `rule_block_state_root_format` |
+| # | File | Problem | Impact | Fix |
+|---|------|---------|--------|-----|
+| 1 | `src/p2p/sync.rs` `handle_reorg` | Blocks on the reorg path of the RPC `submitblock` were not checked for PoW, hash, merkle root, reward, nbits and chainwork | A fake block with a large `chainwork` could rewind the chain | Call `validate_block_structural` before the rollback |
+| 2 | `src/blockchain.rs` `add_transaction` | RBF removed the old transaction BEFORE the replacement was validated | Anyone could remove another account's pending transaction with a fake (unsigned) transaction that pays a higher fee | The old transaction is restored when validation fails |
+| 3 | `src/blockchain.rs` `add_transaction` | COINBASE/GENESIS transactions passed `validate_transaction` | Polluted mempool | Reject special transactions; reject an old nonce earlier (saves CPU) |
+| 4 | `src/validation.rs` overlay | The recipient balance used `balance_of` (including immature coinbase) | A block passed validation and then failed on apply | Use `mature_balance_at` |
+| 5 | `src/validation.rs` | `output_script` is part of the txid but was not signed | txid malleability, data bloat | New rule E013: it must be empty |
+| 6 | `src/validation.rs` header | The header `nbits` was not limited by `pow_limit` | Cheap fake headers | Added the limit check |
+| 7 | `src/p2p/message.rs` | Strings from the network had no limit (up to 32 MB); headers could carry transactions | Memory/CPU waste | Limit of 1024 bytes; headers that carry transactions are rejected |
+| 8 | `src/p2p/network.rs` | A `getheaders` locator of up to 5000 entries, each scanning the whole chain | CPU DoS | At most 101 locator entries |
+| 9 | `src/p2p/sync.rs` | Side-chain blocks did not check the `state_root` format | Consistency | Added `rule_block_state_root_format` |
 
-## Diperbaiki juga (blockchain belum diluncurkan, jadi aman diubah)
+## Also fixed (the chain was not launched yet, so changing them was safe)
 
-- `Block::compute_work` sekarang menghitung work 256-bit: `2^256 / (target + 1)` (sebelumnya selalu 1). Fork-choice kini memakai work terbanyak. Genesis tetap `chainwork = 1` (nilai beku), hash genesis tidak berubah. Test `security_hardening_test.rs` disesuaikan.
-- `submitblock` tidak lagi menghapus seluruh mempool; hanya tx yang basi.
-- `is_txid_in_chain` (scan seluruh rantai per tx) dihapus dari `add_transaction`; nonce yang sudah terpakai sudah menolak tx tersebut.
-- Alamat bech32 harus 20 byte.
+- `Block::compute_work` now computes 256-bit work: `2^256 / (target + 1)` (it used to return 1). Fork choice uses the most cumulative work. The genesis block keeps `chainwork = 1` (a frozen value), so the genesis hash is unaffected. The test `security_hardening_test.rs` was adjusted.
+- `submitblock` no longer clears the whole mempool; it removes only the stale transactions.
+- `is_txid_in_chain` (a scan of the whole chain per transaction) was removed from `add_transaction`; an already used nonce already rejects such a transaction.
+- Bech32 addresses must be 20 bytes.
 
-## Koreksi temuan
+## Correction of a finding
 
-Aturan Median-Time-Past TIDAK perlu ditambahkan: aturan `timestamp >= prev` sudah lebih ketat, dan retarget memakai MTP.
+A Median-Time-Past rule does NOT need to be added: the rule `timestamp >= parent timestamp` is already stricter, and the retarget uses the median time past.
 
-## Audit double spending, koin dari udara kosong, saldo tidak berkurang
+## Audit of double spending, coins from nothing and balances that do not decrease
 
-Audit manual (tanpa kompilasi), hanya jalur uang: `validation.rs`, `storage/state.rs`, `blockchain.rs` (`stage_block`, `connect_block`, mempool), `p2p/sync.rs` (reorg), `pow.rs`, `block.rs`, `ed25519/*`.
+Manual audit (no compilation), money paths only: `validation.rs`, `storage/state.rs`, `blockchain.rs` (`stage_block`, `connect_block`, mempool), `p2p/sync.rs` (reorg), `pow.rs`, `block.rs`, `ed25519/*`.
 
-### Yang diperiksa dan terbukti aman
+### Checked and found safe
 
-| Risiko | Mengapa aman |
-|--------|--------------|
-| Double spend (tx yang sama dua kali / replay) | Nonce harus sama persis dengan nonce akun (`apply_tx_to_account`), txid ganda dalam satu block ditolak (E025), tanda tangan memuat chain id |
-| Saldo tidak berkurang setelah transaksi | `apply_tx_to_account` selalu mengurangi `amount + fee` dengan `checked_sub`; self-send hanya mengembalikan `amount`, fee tetap berkurang |
-| Koin dari udara kosong | `connect_block` memeriksa `pending_supply_delta == subsidy` sebelum commit; reward, subsidy, total_fees, merkle, dan txid dicek ulang di validasi |
-| Overflow / underflow | Semua penjumlahan saldo, fee, nonce, dan reward memakai `checked_*` |
-| Spend coinbase belum matang | Validasi dan apply memakai aturan maturity yang sama (`block.index`) |
-| Tx tanpa tanda tangan lolos | `COINBASE` / `GENESIS` tidak lagi dianggap spesial di luar genesis; alamat `from` harus sama persis dengan hash public key |
+| Risk | Why it is safe |
+|------|----------------|
+| Double spend (the same transaction twice / replay) | The nonce must equal the account nonce exactly (`apply_tx_to_account`), a duplicate txid inside one block is rejected (E025), the signature contains the chain id |
+| Balance does not decrease after a transaction | `apply_tx_to_account` always subtracts `amount + fee` with `checked_sub`; a self-send only returns `amount`, the fee is still subtracted |
+| Coins from nothing | `connect_block` checks `pending_supply_delta == subsidy` before the commit; reward, subsidy, total fees, merkle root and txid are checked again in validation |
+| Overflow / underflow | All additions of balances, fees, nonces and rewards use `checked_*` |
+| Spending an immature coinbase | Validation and apply use the same maturity rule (`block.index`) |
+| A transaction without a signature passes | `COINBASE` / `GENESIS` are no longer special outside the genesis block; the `from` address must equal the hash of the public key exactly |
 
-### Sudah diperbaiki di kode
+### Fixed in the code
 
-| # | Berkas | Masalah | Dampak | Perbaikan |
-|---|--------|---------|--------|-----------|
-| 10 | `src/blockchain.rs` `circulating_supply`, `mine_pending`; `src/validation.rs` `validate_block` | Suplai dihitung dari `reward` (subsidy + fee), padahal fee hanya berpindah dari pengirim ke miner | Suplai yang dilaporkan RPC membengkak; di dekat batas 780 juta block valid bisa ditolak (E041) | Hitung dari `subsidy` saja |
-| 11 | `src/validation.rs` `validate_block_transactions` | Tx spesial (`COINBASE`/`GENESIS`) dilewati (`continue`) padahal `stage_block` menolaknya | Block lolos validasi lalu gagal saat apply; di jalur reorg memicu rebuild state penuh | Tolak langsung dengan E026, sama seperti `validate_tx_for_block` |
+| # | File | Problem | Impact | Fix |
+|---|------|---------|--------|-----|
+| 10 | `src/blockchain.rs` `circulating_supply`, `mine_pending`; `src/validation.rs` `validate_block` | The supply was computed from `reward` (subsidy + fees), but fees only move from the sender to the miner | The supply reported by the RPC was inflated; close to the 780 million limit a valid block could be rejected (E041) | Compute from `subsidy` only |
+| 11 | `src/validation.rs` `validate_block_transactions` | Special transactions (`COINBASE`/`GENESIS`) were skipped (`continue`) although `stage_block` rejects them | A block passed validation and then failed on apply; on the reorg path this triggered a full state rebuild | Reject at once with E026, like `validate_tx_for_block` |
 
-Catatan: kedua perbaikan tidak mengubah hasil validasi untuk rantai yang ada sekarang (suplai jauh di bawah batas, dan block normal tidak memuat tx spesial), jadi tidak memecah konsensus.
+Note: both fixes leave the validation result of an existing chain unchanged (the supply is far below the limit and normal blocks carry no special transactions), so they do not split consensus.
 
-## Audit Ed25519, wallet dan fitur uncle/retarget (manual, tanpa kompilasi)
+## Audit of Ed25519, the wallet and the uncle / retarget features (manual, no compilation)
 
-| Temuan | Status |
+| Finding | Status |
 |---|---|
-| Verifikasi tanda tangan memakai `verify_strict` (menolak S >= L dan titik orde kecil), panjang kunci dan tanda tangan dicek | Aman |
-| Rotasi kunci: kunci yang sudah dipakai tidak pernah valid lagi (`rule_auth_hash_with`), `next_auth_hash` wajib beda dan bukan nol | Aman |
-| Digest tanda tangan mengikat chain id (magic jaringan), algoritma, kunci publik dan hash kunci berikutnya | Aman |
-| **Enkripsi wallet memakai nonce AES-GCM yang SAMA untuk semua entri dan semua penyimpanan** | **Bug, diperbaiki:** nonce acak 96-bit baru per entri pada setiap penyimpanan (`wallet.rs`), tes `wallet_encryption_never_reuses_a_nonce` |
-| **Era hadiah dihitung `height / interval` dengan interval dari jadwal aturan: soft fork yang mengubah panjang era akan menghitung ulang masa lalu dan menaikkan hadiah (batas supply bisa bocor)** | **Bug, diperbaiki:** era dihitung per segmen jadwal (`reward_reductions_in`), tes `changing_the_era_length_keeps_past_reductions` |
-| Uncle: hadiah diambil dari subsidi, ancestry dicek di `connect_block` di semua jalur (mining, sync, reorg, reindex), uncle ganda ditolak (E079) | Aman |
-| `Cargo.lock` lama masih memuat paket `ml-dsa` dan tidak memuat `ed25519-dalek`, sehingga build dengan `--locked` gagal | Dihapus. Jalankan `cargo generate-lockfile` sekali dan simpan hasilnya |
-
-| **Node yang mendengarkan di `0.0.0.0:<port>` menolak SEMUA koneksi keluar ke peer lain di port yang sama (cek koneksi ke diri sendiri terlalu lebar), sehingga node dengan port bawaan tidak pernah bisa menyambung ke seed** | **Bug, diperbaiki** di `attempt_connect` dan `try_feeler`: hanya loopback atau alamat kosong di port sendiri yang ditolak |
+| Signatures are verified with `verify_strict` (rejects S >= L and small-order points); key and signature lengths are checked | Safe |
+| Key rotation: a key that was used is never valid again (`rule_auth_hash_with`); `next_auth_hash` must differ and must not be zero | Safe |
+| The signature digest binds the chain id (network magic), the algorithm, the public key and the next key hash | Safe |
+| **Wallet encryption used the SAME AES-GCM nonce for all entries and all saves** | **Bug, fixed:** a fresh random 96-bit nonce per entry on every save (`wallet.rs`), test `wallet_encryption_never_reuses_a_nonce` |
+| **The reward era was computed as `height / interval` with the interval from the rule schedule: a soft fork that changed the era length would recompute the past and raise the reward (the supply cap could leak)** | **Bug, fixed:** the era is counted per schedule segment (`reward_reductions_in`), test `changing_the_era_length_keeps_past_reductions` |
+| Uncles: the reward is taken from the subsidy, ancestry is checked in `connect_block` on every path (mining, sync, reorg, reindex), a duplicate uncle is rejected (E079) | Safe |
+| An old `Cargo.lock` still contained the `ml-dsa` package and not `ed25519-dalek`, so a `--locked` build failed | Fixed: the current `Cargo.lock` contains `ed25519-dalek` and no `ml-dsa` |
+| **A node that listens on `0.0.0.0:<port>` refused ALL outgoing connections to other peers on the same port (the self-connection check was too wide), so a node on the default port could never connect to a seed** | **Bug, fixed** in `attempt_connect` and `try_feeler`: only a loopback or unspecified address on the node's own port is refused |
