@@ -1,0 +1,23 @@
+# Copyright (c) 2026 Aldianokto
+# Distributed under the Apache License, see the accompanying
+# file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
+
+# Extra Cargo configuration for profiling (perf, flamegraph, samply, valgrind). Cargo does NOT load
+# this file by itself; pass it on the command line:
+#
+#   cargo build --release --config .cargo/config.profiling.toml
+#
+# Use a separate target directory so the normal release build is not rebuilt each time:
+#
+#   CARGO_TARGET_DIR=target/profiling cargo build --release --config .cargo/config.profiling.toml
+#
+# The binaries built this way are for measuring only. Release binaries must be built without this file.
+
+[profile.release]
+# Keep symbols and line tables so profilers can show function names and source lines.
+debug = true
+strip = "none"
+
+[build]
+# Frame pointers make stack traces of `perf` accurate.
+rustflags = ["-C", "force-frame-pointers=yes"]
