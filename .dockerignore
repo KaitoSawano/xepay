@@ -1,0 +1,15 @@
+# Keep the build context small and the build reproducible.
+target/
+.git/
+.github/
+assets/
+docs/
+contrib/
+*.md
+!README.md
+/xepay
+/xepayd
+/xepay-miner
+/xepay-genesis
+*.log
+.DS_Store
