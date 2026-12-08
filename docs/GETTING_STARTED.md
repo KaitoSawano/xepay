@@ -4,7 +4,7 @@ This guide will help you build, configure, and run an XEPAY CHAIN node from sour
 
 ## 1. Prerequisites
 
-- Rust (1.75 or later)
+- Rust (1.75 or later). The file `rust-toolchain.toml` makes rustup install the stable toolchain with `rustfmt` and `clippy` automatically
 - Git
 - Cargo
 
