@@ -1,0 +1,11 @@
+# Copyright (c) 2026 Aldianokto
+# Distributed under the Apache License, see the accompanying
+# file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
+
+# Toolchain used by rustup for this workspace. The minimum supported Rust
+# version (1.75) is set by `rust-version` in Cargo.toml; this file selects the
+# toolchain that is actually installed and used for builds, formatting and lints.
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

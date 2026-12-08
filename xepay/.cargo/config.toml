@@ -1,0 +1,22 @@
+# Copyright (c) 2026 Aldianokto
+# Distributed under the Apache License, see the accompanying
+# file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
+
+# Cargo configuration for the whole workspace (xepay, xepay-core, xepay-crypto).
+# It only adds short aliases and network settings; it does not change how the code is compiled.
+
+# The aliases run the same commands as the CI workflow (.github/workflows/ci.yml).
+[alias]
+fmt-check = "fmt --all -- --check"
+lint = "clippy --workspace --all-targets -- -D warnings"
+check-all = "check --workspace --all-targets"
+test-all = "test --workspace --all-targets"
+test-doc = "test --workspace --doc"
+build-release = "build --release --locked --workspace"
+
+[net]
+# Retry a failed download of a crate a few times before giving up.
+retry = 3
+
+[term]
+color = "auto"

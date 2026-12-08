@@ -1,0 +1,27 @@
+# Copyright (c) 2026 Aldianokto
+# Distributed under the Apache License, see the accompanying
+# file LICENSE or https://www.apache.org/licenses/LICENSE-2.0.
+
+# Configuration for the "typos" spell checker (https://github.com/crate-ci/typos).
+
+[default]
+extend-ignore-re = [
+    # Hex strings (hashes, keys, nonces).
+    "[0-9a-fA-F]{16,}",
+]
+
+[default.extend-words]
+# Project names and terms that are spelled on purpose.
+xepay = "xepay"
+XEPAY = "XEPAY"
+Xephash = "Xephash"
+XEPC = "XEPC"
+Aldianokto = "Aldianokto"
+
+[files]
+extend-exclude = [
+    "target/",
+    "Cargo.lock",
+    "assets/",
+    "docs/images/",
+]

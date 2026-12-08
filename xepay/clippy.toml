@@ -1,0 +1,19 @@
+# Clippy configuration for the whole workspace (xepay, xepay-core, xepay-crypto).
+#
+# The MSRV is not repeated here: clippy reads `rust-version` from Cargo.toml.
+#
+# The thresholds below are the clippy defaults, written down on purpose so a
+# change to them is a visible, reviewed change and not a silent upgrade effect.
+too-many-arguments-threshold = 7
+type-complexity-threshold = 250
+enum-variant-size-threshold = 200
+
+# Tests may unwrap, expect, panic and index freely. Production code is still
+# held to the lints (xepay-core denies unwrap/expect/panic/indexing outside tests).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+# Project words that must not be flagged as "missing backticks" in doc comments.
+doc-valid-idents = ["XEPAY", "XEPC", "Xephash", "Aldian", "LevelDB", ".."]

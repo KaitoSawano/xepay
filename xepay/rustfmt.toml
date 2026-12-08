@@ -1,0 +1,2 @@
+# Same as the defaults; written down so `rustfmt <file>` and `cargo fmt` agree.
+edition = "2021"
