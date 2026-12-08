@@ -68,9 +68,6 @@ xepay-crypto = { path = "crypto" }
 # Address encoding: Base58Check and Bech32 are implemented from scratch in
 # src/base58.rs and src/bech32.rs (no external crates).
 
-# Daemonization.
-nix = { version = "0.29", features = ["process", "signal"] }
-
 # Storage.
 rlp = "0.5"
 rusty-leveldb = "1.0"
@@ -78,6 +75,11 @@ rusty-leveldb = "1.0"
 # Signatures: Ed25519 with auto key-rotation (every transaction commits to the
 # hash of the NEXT public key, so a key is only exposed while it is being used).
 ed25519-dalek = "2.1"
+
+# Daemonization (`xepayd -daemon`). Unix only: on Windows the background node is started with
+# process creation flags from the standard library instead.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["process", "signal"] }
 
 [dev-dependencies]
 tempfile = "3"

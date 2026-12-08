@@ -159,11 +159,16 @@ filled from a synced node with `xepay generatecheckpoints`.
 
 ## 10. Networks
 
-| Network | Flag | P2P port | RPC port | Magic | Data directory |
+| Network | Flag | P2P port | RPC port | Magic | Data directory (Linux; see below) |
 |---|---|---|---|---|---|
 | Mainnet | (none) | 7555 | 7554 | `XEPA` (58455041) | `~/.xepay` |
 | Testnet | `-testnet` | 12255 | 12254 | `XTES` (58544553) | `~/.xepay-testnet` |
 | Regtest | `-regtest` | 18444 | 18443 | `XREG` (58524547) | `~/.xepay-regtest` |
+
+The data directory follows the operating system: Linux and other Unix use the hidden folder in the home directory
+shown above, macOS uses `~/Library/Application Support/Xepay` (`Xepay-testnet`, `Xepay-regtest`) and Windows uses
+`%APPDATA%\Xepay` (`Xepay-testnet`, `Xepay-regtest`). An existing legacy `~/.xepay` folder is kept in use until the new one
+exists. `-datadir=<dir>` and `XEPC_DATADIR` override all of this. The location is a node setting, not a consensus rule.
 
 Genesis (message `ID Today 01/Des/2026 Aldianokto, Chaos in the Treasury, Order in the Code`, secret `Freedom Beyond Banks`; Ed25519 signatures, see `docs/HARD_FORK_ED25519.md`; for the separation of genesis and rule parameters and the other pinned values, see `docs/GENESIS_AND_RULES.md`):
 

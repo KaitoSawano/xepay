@@ -266,6 +266,21 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
     std::process::exit(0);
 }
 
+/// Windows and other non-Unix systems have no SIGTERM or SIGHUP: only Ctrl+C (and the RPC
+/// `stop` command) end the node.
+#[cfg(not(unix))]
+fn install_signal_handlers(rpc_shutdown: Arc<AtomicBool>, _is_daemon_child: bool) {
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            println!();
+            println!("[signal] Ctrl+C received. Initiating full shutdown...");
+            SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+        }
+    });
+    let _ = rpc_shutdown;
+}
+
+#[cfg(unix)]
 fn install_signal_handlers(rpc_shutdown: Arc<AtomicBool>, is_daemon_child: bool) {
     use tokio::signal::unix::{signal, SignalKind};
 
@@ -356,6 +371,7 @@ fn detach_to_background() {
 
     // Own session, no controlling terminal: closing the terminal (SIGHUP) or
     // pressing Ctrl+C in it cannot reach the background node.
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         unsafe {
@@ -365,6 +381,13 @@ fn detach_to_background() {
                     .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
             });
         }
+    }
+    // Windows: no console and its own process group (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP),
+    // so closing the terminal or pressing Ctrl+C in it cannot reach the background node.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200);
     }
 
     match cmd.spawn() {

@@ -25,12 +25,103 @@ pub const PID_FILE: &str = "xepayd.pid";
 
 static LOG_MUTEX: Mutex<()> = Mutex::new(());
 
+/// Operating-system families that have their own default data directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    /// Linux, the BSDs and every other Unix: `~/.xepay`.
+    Unix,
+    /// macOS: `~/Library/Application Support/Xepay`.
+    MacOs,
+    /// Windows: `%APPDATA%\Xepay`.
+    Windows,
+}
+
+impl Platform {
+    /// The platform this binary was built for.
+    pub fn current() -> Platform {
+        if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else if cfg!(windows) {
+            Platform::Windows
+        } else {
+            Platform::Unix
+        }
+    }
+}
+
+/// Folder name used on macOS and Windows: the Unix name without its leading dot and
+/// with a capital first letter (`.xepay-testnet` becomes `Xepay-testnet`).
+pub fn platform_dir_name(unix_name: &str) -> String {
+    let trimmed = unix_name.trim_start_matches('.');
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Default data directory when neither `-datadir` nor `XEPC_DATADIR` is set. It follows the
+/// usual place of each operating system, like the reference coins:
+///
+/// | Platform | Mainnet |
+/// |---|---|
+/// | Linux and other Unix | `~/.xepay` |
+/// | macOS | `~/Library/Application Support/Xepay` |
+/// | Windows | `%APPDATA%\Xepay` |
+///
+/// Testnet and regtest use `-testnet` / `-regtest` variants of the same name. On macOS and
+/// Windows an existing legacy `~/.xepay` folder is kept in use as long as the new folder does not
+/// exist yet, so no data is ever moved or hidden. Without a home directory the old behavior is
+/// kept (a folder in the working directory).
+pub fn default_datadir_for(
+    platform: Platform,
+    home: Option<&Path>,
+    appdata: Option<&Path>,
+    unix_name: &str,
+    exists: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    let legacy = home
+        .map(|h| h.join(unix_name))
+        .unwrap_or_else(|| PathBuf::from(".").join(unix_name));
+    let native_base: Option<PathBuf> = match platform {
+        Platform::Unix => None,
+        Platform::MacOs => home.map(|h| h.join("Library").join("Application Support")),
+        Platform::Windows => appdata
+            .map(|a| a.to_path_buf())
+            .or_else(|| home.map(|h| h.join("AppData").join("Roaming"))),
+    };
+    match native_base {
+        None => legacy,
+        Some(base) => {
+            let native = base.join(platform_dir_name(unix_name));
+            if !exists(&native) && exists(&legacy) {
+                legacy
+            } else {
+                native
+            }
+        }
+    }
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn datadir() -> PathBuf {
     if let Ok(custom) = std::env::var("XEPC_DATADIR") {
         return PathBuf::from(custom);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(spec::current_network().datadir_name())
+    let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
+    let appdata = env_path("APPDATA");
+    default_datadir_for(
+        Platform::current(),
+        home.as_deref(),
+        appdata.as_deref(),
+        spec::current_network().datadir_name(),
+        &|p: &Path| p.exists(),
+    )
 }
 
 pub fn blocks_dir() -> PathBuf {
@@ -236,5 +327,69 @@ pub fn append_debug_log(line: &str) {
         .open(path)
     {
         let _ = f.write_all(entry.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod platform_dir_tests {
+    use super::*;
+
+    fn none(_: &Path) -> bool {
+        false
+    }
+
+    #[test]
+    fn dir_name_drops_the_dot_and_capitalizes() {
+        assert_eq!(platform_dir_name(".xepay"), "Xepay");
+        assert_eq!(platform_dir_name(".xepay-testnet"), "Xepay-testnet");
+        assert_eq!(platform_dir_name(".xepay-regtest"), "Xepay-regtest");
+        assert_eq!(platform_dir_name(""), "");
+    }
+
+    #[test]
+    fn unix_keeps_the_hidden_home_folder() {
+        let home = Path::new("/home/alice");
+        let p = default_datadir_for(Platform::Unix, Some(home), None, ".xepay", &none);
+        assert_eq!(p, PathBuf::from("/home/alice/.xepay"));
+        let t = default_datadir_for(Platform::Unix, Some(home), None, ".xepay-testnet", &none);
+        assert_eq!(t, PathBuf::from("/home/alice/.xepay-testnet"));
+    }
+
+    #[test]
+    fn unix_without_home_uses_the_working_directory() {
+        let p = default_datadir_for(Platform::Unix, None, None, ".xepay", &none);
+        assert_eq!(p, PathBuf::from("./.xepay"));
+    }
+
+    #[test]
+    fn macos_uses_application_support() {
+        let home = Path::new("/Users/alice");
+        let p = default_datadir_for(Platform::MacOs, Some(home), None, ".xepay", &none);
+        assert_eq!(p, PathBuf::from("/Users/alice/Library/Application Support/Xepay"));
+    }
+
+    #[test]
+    fn windows_uses_appdata_then_the_roaming_folder() {
+        let appdata = Path::new("C:\\Users\\alice\\AppData\\Roaming");
+        let p = default_datadir_for(Platform::Windows, None, Some(appdata), ".xepay", &none);
+        assert_eq!(p, appdata.join("Xepay"));
+        let home = Path::new("C:\\Users\\alice");
+        let q = default_datadir_for(Platform::Windows, Some(home), None, ".xepay-testnet", &none);
+        assert_eq!(q, home.join("AppData").join("Roaming").join("Xepay-testnet"));
+    }
+
+    #[test]
+    fn existing_legacy_folder_is_kept_until_the_native_one_exists() {
+        let home = Path::new("/Users/alice");
+        let legacy = home.join(".xepay");
+        let native = home.join("Library").join("Application Support").join("Xepay");
+
+        let only_legacy = |p: &Path| p == legacy.as_path();
+        let p = default_datadir_for(Platform::MacOs, Some(home), None, ".xepay", &only_legacy);
+        assert_eq!(p, legacy);
+
+        let both = |p: &Path| p == legacy.as_path() || p == native.as_path();
+        let q = default_datadir_for(Platform::MacOs, Some(home), None, ".xepay", &both);
+        assert_eq!(q, native);
     }
 }

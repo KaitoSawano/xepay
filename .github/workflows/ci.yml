@@ -54,6 +54,31 @@ jobs:
       - name: Documentation tests
         run: cargo test --workspace --doc
 
+  portability:
+    name: Check ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check that every target compiles
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Data directory tests
+        run: cargo test -p xepay --lib platform_dir_tests
+
   build:
     name: Build ${{ matrix.target }}
     needs: test
