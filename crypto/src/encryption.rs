@@ -9,8 +9,30 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
 
+/// Smallest salt accepted by `try_derive_key` (the wallet writes 16 random bytes).
+pub const MIN_SALT_LEN: usize = 16;
+
+/// Like `derive_key`, but refuses a salt that is not valid hex or is shorter than
+/// `MIN_SALT_LEN` bytes. `derive_key` silently falls back to an EMPTY salt for a
+/// broken one, which would turn a damaged or tampered wallet file into an
+/// unsalted key. The wallet uses this function.
+pub fn try_derive_key(password: &str, salt_hex: &str) -> Result<[u8; 32], String> {
+    let salt = hex::decode(salt_hex).map_err(|_| "wallet salt is not valid hex".to_string())?;
+    if salt.len() < MIN_SALT_LEN {
+        return Err(format!(
+            "wallet salt is too short ({} bytes, at least {} are required)",
+            salt.len(),
+            MIN_SALT_LEN
+        ));
+    }
+    let mut key = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, 600_000, &mut key);
+    Ok(key)
+}
+
 /// Derive a 32-byte key from a password and salt using PBKDF2-HMAC-SHA256.
 /// The iteration count is set to 600,000 as recommended by OWASP for 2023.
+/// Prefer `try_derive_key`, which rejects a broken salt instead of ignoring it.
 pub fn derive_key(password: &str, salt_hex: &str) -> [u8; 32] {
     let salt = hex::decode(salt_hex).unwrap_or_default();
     let mut key = [0u8; 32];

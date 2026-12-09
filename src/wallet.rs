@@ -30,6 +30,10 @@ pub struct Wallet {
     pub encrypted: bool,
     pub salt: String,
     pub nonce: String,
+    /// The passphrase, kept in memory only. It is NEVER written to wallet.dat
+    /// (`skip`): an older version serialized it, which stored the passphrase in
+    /// plaintext next to the ciphertext.
+    #[serde(skip)]
     pub cached_password: Option<String>,
 }
 
@@ -91,20 +95,20 @@ impl Wallet {
     /// no cached password is written as-is so that the normal
     /// unencrypted development workflow keeps working.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if self.encrypted || self.cached_password.is_some() {
-            let password = match &self.cached_password {
-                Some(p) => p.clone(),
-                None => return Err("wallet is encrypted but no password is cached".into()),
-            };
-            let encrypted = self.to_encrypted(&password)?;
-            let data = serde_json::to_string_pretty(&encrypted).map_err(|e| e.to_string())?;
-            // Atomic + owner-only (0600): a crash while saving must never
-            // truncate wallet.dat, and other local users must not read it.
-            datadir::write_atomic(path, data.as_bytes(), true).map_err(|e| e.to_string())
+        let data = if self.encrypted {
+            // Already encrypted: write it as it is. The passphrase is not a part of
+            // the file (`cached_password` is skipped by serde).
+            serde_json::to_string_pretty(self)
+        } else if let Some(password) = &self.cached_password {
+            let encrypted = self.to_encrypted(password)?;
+            serde_json::to_string_pretty(&encrypted)
         } else {
-            let data = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-            datadir::write_atomic(path, data.as_bytes(), true).map_err(|e| e.to_string())
+            serde_json::to_string_pretty(self)
         }
+        .map_err(|e| e.to_string())?;
+        // Atomic + owner-only (0600): a crash while saving must never
+        // truncate wallet.dat, and other local users must not read it.
+        datadir::write_atomic(path, data.as_bytes(), true).map_err(|e| e.to_string())
     }
 
     /// Produce a copy of the wallet whose entries are encrypted with the
@@ -127,7 +131,7 @@ impl Wallet {
             self.nonce.clone()
         };
 
-        let key = encryption::derive_key(password, &salt);
+        let key = encryption::try_derive_key(password, &salt)?;
 
         let mut encrypted_entries = Vec::new();
         for entry in &self.entries {
@@ -194,7 +198,7 @@ impl Wallet {
         }
 
         let salt = crate::utils::random_hex(16);
-        let key = encryption::derive_key(password, &salt);
+        let key = encryption::try_derive_key(password, &salt)?;
         let nonce = crate::utils::random_hex(12);
 
         let mut encrypted_entries = Vec::new();
@@ -231,7 +235,7 @@ impl Wallet {
             return Ok(self.clone());
         }
 
-        let key = encryption::derive_key(password, &self.salt);
+        let key = encryption::try_derive_key(password, &self.salt)?;
 
         let mut decrypted_entries = Vec::new();
         for entry in &self.entries {

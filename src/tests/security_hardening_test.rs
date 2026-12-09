@@ -232,3 +232,81 @@ fn wallet_encryption_never_reuses_a_nonce() {
         .expect("decrypt");
     assert_eq!(back.entries.len(), 4);
 }
+
+// The passphrase used to be serialized into wallet.dat (`cached_password`), which
+// put it in plaintext next to the ciphertext. It must never reach the disk.
+#[test]
+fn wallet_file_never_contains_the_passphrase() {
+    use xepay::wallet::Wallet;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("wallet.dat");
+    let pass = "correct horse battery staple";
+
+    let mut w = Wallet::new();
+    w.add_new_address("main".to_string());
+    w.encrypt(pass).expect("encrypt");
+    w.save_to(&path).expect("save");
+
+    let text = std::fs::read_to_string(&path).expect("read wallet file");
+    assert!(!text.contains(pass), "the passphrase is stored in wallet.dat");
+    assert!(
+        !text.contains("cached_password"),
+        "the passphrase field is stored in wallet.dat"
+    );
+
+    // An encrypted wallet can be loaded and saved again without the passphrase.
+    let loaded = Wallet::load_from(&path).expect("load");
+    assert!(loaded.encrypted);
+    assert!(loaded.cached_password.is_none());
+    loaded.save_to(&path).expect("save without a passphrase");
+
+    // After a decrypt the passphrase is kept in memory only, and a re-save is still encrypted.
+    let unlocked = loaded.decrypt(pass).expect("decrypt");
+    unlocked.save_to(&path).expect("re-save");
+    let text = std::fs::read_to_string(&path).expect("read wallet file");
+    assert!(!text.contains(pass));
+    assert!(Wallet::load_from(&path).expect("reload").encrypted);
+}
+
+// A wallet file written by an older version still holds the passphrase. Loading it
+// must work, and the next save must drop it.
+#[test]
+fn wallet_file_of_an_older_version_is_cleaned_on_save() {
+    use xepay::wallet::Wallet;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("wallet.dat");
+    let pass = "an old passphrase";
+
+    let mut w = Wallet::new();
+    w.add_new_address("main".to_string());
+    w.encrypt(pass).expect("encrypt");
+    w.save_to(&path).expect("save");
+
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+    value["cached_password"] = serde_json::Value::String(pass.to_string());
+    std::fs::write(&path, serde_json::to_string(&value).expect("json")).expect("write");
+
+    let loaded = Wallet::load_from(&path).expect("an old wallet file must still load");
+    assert!(loaded.cached_password.is_none());
+    loaded.save_to(&path).expect("save");
+    let text = std::fs::read_to_string(&path).expect("read wallet file");
+    assert!(!text.contains(pass));
+}
+
+// A broken salt must be an error, not a silent fall back to an empty salt.
+#[test]
+fn key_derivation_rejects_a_broken_salt() {
+    use xepay_crypto::encryption::try_derive_key;
+
+    assert!(try_derive_key("pw", "not hex").is_err());
+    assert!(try_derive_key("pw", "").is_err());
+    assert!(try_derive_key("pw", "00112233").is_err()); // 4 bytes: too short
+    let good = "00112233445566778899aabbccddeeff"; // 16 bytes
+    let a = try_derive_key("pw", good).expect("good salt");
+    let b = try_derive_key("pw", good).expect("good salt");
+    assert_eq!(a, b);
+    assert_ne!(a, try_derive_key("other", good).expect("good salt"));
+}

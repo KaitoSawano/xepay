@@ -26,7 +26,11 @@ key chain of one seed is the only derivation scheme.
 
 ## Encryption
 
-- Encrypt: `./xepay encryptwallet "<password>"` (AES-256-GCM, key from PBKDF2-HMAC-SHA256).
-- Unlock: `./xepay walletpassphrase "<password>"`.
+- Encrypt: `./xepay encryptwallet "<password>"` (AES-256-GCM, key from PBKDF2-HMAC-SHA256 with 600,000 iterations and a random 16-byte salt; the password must not be empty).
+- Unlock: `./xepay walletpassphrase "<password>" [seconds]`. With `seconds` (1 to 86400) the wallet locks itself again after that time. Without it the wallet stays unlocked until `walletlock` or a restart, so use a timeout.
+- Lock: `./xepay walletlock` forgets the password held in memory.
+- The password is kept in the node's memory only while the wallet is unlocked. It is never written to `wallet.dat`.
+- Passing the password on the command line can leave it in your shell history and in the process list. Clear the history, or call the RPC from a script that reads the password from a protected place.
+- Anyone who has root on the machine can read an unlocked wallet from memory; encryption protects a copy or a backup of the file, not a compromised server.
 
 **Important:** back up `wallet.dat`. If you lose it, your funds are lost forever.

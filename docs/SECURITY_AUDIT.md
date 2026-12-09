@@ -96,3 +96,18 @@ The other `unwrap()`, `expect()` and slice sites outside the tests were read one
 - The state database and the trie use `Mutex::lock().unwrap()`. If some thread ever panics while holding a lock, later accesses panic too (the node stops working until restarted). This is a fail-stop choice; recovering from a poisoned lock could expose a half-updated trie.
 - Difficulty only changes every 2,400 blocks (as in Bitcoin). A sudden loss of most of the hashrate slows the chain until the next retarget. A per-block algorithm would be a consensus change and needs its own activation height and announcement.
 - Memory limits are generous (mempool 300 MB, read buffers 512 MB in total, 100 orphan blocks); lower them on small machines if needed.
+
+## Wallet encryption review (manual, no compilation)
+
+| Finding | Status |
+|---|---|
+| **The passphrase was written to `wallet.dat` in plaintext.** `Wallet.cached_password` was serialized by serde, and `encryptwallet` and every later save wrote it next to the ciphertext, so the encryption protected nothing for anyone who could read the file or a backup | **Bug, fixed:** the field is `#[serde(skip)]`; `save_to` writes an already encrypted wallet as it is, with no password needed. Tests `wallet_file_never_contains_the_passphrase` and `wallet_file_of_an_older_version_is_cleaned_on_save` |
+| Key derivation fell back to an EMPTY salt when the stored salt was not valid hex | **Fixed:** the wallet uses `try_derive_key`, which refuses a salt that is not hex or shorter than 16 bytes. Test `key_derivation_rejects_a_broken_salt` |
+| `walletpassphrase` kept the wallet unlocked for ever and there was no `walletlock` | **Fixed:** optional timeout (1 to 86400 seconds) and a new `walletlock` RPC / CLI command |
+| `encryptwallet` accepted an empty password | **Fixed:** rejected |
+| Key derivation: PBKDF2-HMAC-SHA256, 600,000 iterations, random 16-byte salt; AES-256-GCM with a fresh random nonce per entry on every save | Safe. This is stronger than the Bitcoin Core wallet default (AES-256-CBC, SHA-512 key stretching calibrated to about 100 ms) |
+| Wallet files are written atomically with mode 0600 on Unix | Safe on Unix. On Windows no ACL is set, the file inherits the permissions of the folder (`%APPDATA%`, which is per user) |
+
+**If you used an older build and encrypted a wallet with it:** the passphrase of that wallet is stored in the file and in every backup of it. Create a new wallet with the fixed build, encrypt it with a NEW passphrase, move the funds, and treat the old file and its copies as exposed. Changing only the passphrase of the old wallet is not enough, because the keys themselves were in the same file.
+
+Not done (would need a new dependency, so a change of `Cargo.lock`): zeroing the passphrase and the keys in memory after use (the `zeroize` crate), and a memory-hard KDF such as Argon2id.

@@ -14,7 +14,7 @@ pub mod sha3;
 pub mod xephash;
 
 #[cfg(feature = "full")]
-pub use encryption::{aes_decrypt, aes_encrypt, derive_key};
+pub use encryption::{aes_decrypt, aes_encrypt, derive_key, try_derive_key};
 #[cfg(feature = "full")]
 pub use hash::sha3_256_hex;
 pub use sha3::{sha3_256, Sha3_256, SHA3_256_OUTPUT_SIZE};

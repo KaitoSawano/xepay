@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock};
@@ -393,6 +393,9 @@ pub fn call_and_print(method: &str, params: Vec<Value>) {
     }
 }
 
+/// Longest unlock time accepted by `walletpassphrase` (one day, in seconds).
+const MAX_UNLOCK_SECS: u64 = 86_400;
+
 fn to_coin(amount: u64) -> String {
     format_xepc(amount)
 }
@@ -499,6 +502,8 @@ struct RpcState {
     /// `Authorization` value of the `rpcuser` / `rpcpassword` login, if one is set.
     basic_auth: Option<String>,
     wallet_password: Arc<RwLock<Option<String>>>,
+    /// Counts unlocks. A timed re-lock only fires if no newer unlock happened.
+    wallet_unlock_generation: Arc<AtomicU64>,
     peer_registry: PeerRegistry,
     network_cmd_tx: mpsc::Sender<NetworkCommand>,
     /// Nodes added with `addnode add` (the network loop connects to them).
@@ -562,6 +567,7 @@ impl RpcServer {
             cookie,
             basic_auth,
             wallet_password: Arc::new(RwLock::new(None)),
+            wallet_unlock_generation: Arc::new(AtomicU64::new(0)),
             peer_registry,
             network_cmd_tx,
             added_nodes: addnode::new_list(),
@@ -758,6 +764,7 @@ impl RpcHandler {
             "getcreatewalletbech32" => self.m_getcreatewalletbech32(),
             "encryptwallet" => m_encryptwallet(req),
             "walletpassphrase" => self.m_walletpassphrase(req),
+            "walletlock" => self.m_walletlock(),
             "getaddressinfo" => m_getaddressinfo(req),
             "setlabel" => m_setlabel(req),
             "backupwallet" => m_backupwallet(req),
@@ -2517,17 +2524,61 @@ impl RpcHandler {
             Err(_) => return RpcResponse::err("wallet not found"),
         };
 
+        // Optional second parameter: seconds until the wallet locks again, like
+        // Bitcoin's `walletpassphrase`. Without it the wallet stays unlocked
+        // until `walletlock` or a restart.
+        let timeout_secs = match req.params.get(1) {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(s) if s > 0 && s <= MAX_UNLOCK_SECS => Some(s),
+                _ => {
+                    return RpcResponse::err(&format!(
+                        "the timeout must be a whole number of seconds between 1 and {}",
+                        MAX_UNLOCK_SECS
+                    ))
+                }
+            },
+        };
+
         match w.decrypt(&pass) {
             Ok(_) => {
-                let mut lock = self.state.wallet_password.blocking_write();
-                *lock = Some(pass);
+                {
+                    let mut lock = self.state.wallet_password.blocking_write();
+                    *lock = Some(pass);
+                }
+                let generation = self
+                    .state
+                    .wallet_unlock_generation
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1;
+                if let Some(secs) = timeout_secs {
+                    let password = Arc::clone(&self.state.wallet_password);
+                    let counter = Arc::clone(&self.state.wallet_unlock_generation);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(secs));
+                        // A newer unlock (or an explicit lock) owns the state now.
+                        if counter.load(Ordering::SeqCst) == generation {
+                            *password.blocking_write() = None;
+                        }
+                    });
+                }
                 RpcResponse::ok(json!({
                     "message": "wallet decrypted successfully",
                     "addresses": w.entries.len(),
+                    "locks_in_seconds": timeout_secs,
                 }))
             }
             Err(e) => RpcResponse::err(&format!("failed to decrypt wallet: {}", e)),
         }
+    }
+
+    /// Forget the passphrase held in memory (the wallet is locked again).
+    fn m_walletlock(&mut self) -> RpcResponse {
+        self.state
+            .wallet_unlock_generation
+            .fetch_add(1, Ordering::SeqCst);
+        *self.state.wallet_password.blocking_write() = None;
+        RpcResponse::ok(json!({ "message": "wallet locked" }))
     }
 
     fn m_dumpprivkey(&self, req: &RpcRequest) -> RpcResponse {
@@ -2807,6 +2858,10 @@ fn m_encryptwallet(req: &RpcRequest) -> RpcResponse {
         Some(p) => p.to_string(),
         None => return RpcResponse::err("encryptwallet requires a password"),
     };
+
+    if pass.is_empty() {
+        return RpcResponse::err("the password must not be empty");
+    }
 
     let mut w = match Wallet::load_default() {
         Ok(w) => w,

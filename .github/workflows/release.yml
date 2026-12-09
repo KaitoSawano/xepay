@@ -114,7 +114,6 @@ jobs:
           done
           cp README.md package/ 2>/dev/null || true
           cp LICENSE package/ 2>/dev/null || true
-          cp CHANGELOG.md package/ 2>/dev/null || true
           find package -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -czf ${{ matrix.archive }} -C package .
 
@@ -128,7 +127,6 @@ jobs:
           }
           if (Test-Path README.md) { Copy-Item README.md package/ }
           if (Test-Path LICENSE) { Copy-Item LICENSE package/ }
-          if (Test-Path CHANGELOG.md) { Copy-Item CHANGELOG.md package/ }
           Compress-Archive -Path package/* -DestinationPath ${{ matrix.archive }}
 
       - name: Generate checksum

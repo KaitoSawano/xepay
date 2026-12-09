@@ -164,11 +164,22 @@ fn main() {
         }
         "walletpassphrase" => {
             if args.len() < 3 {
-                println!("usage: xepay walletpassphrase \"<password>\"");
+                println!("usage: xepay walletpassphrase \"<password>\" [timeout_seconds]");
                 return;
             }
-            rpc::call_and_print("walletpassphrase", vec![json!(args[2])]);
+            let mut params = vec![json!(args[2])];
+            if let Some(t) = args.get(3) {
+                match t.parse::<u64>() {
+                    Ok(secs) => params.push(json!(secs)),
+                    Err(_) => {
+                        println!("the timeout must be a whole number of seconds");
+                        return;
+                    }
+                }
+            }
+            rpc::call_and_print("walletpassphrase", params);
         }
+        "walletlock" => rpc::call_and_print("walletlock", vec![]),
         "getaddtowallet" => rpc::call_and_print("getaddtowallet", vec![]),
         "getaddtoaddress" => {
             if args.len() < 3 {
@@ -379,7 +390,8 @@ fn print_help() {
     println!("  setlabel \"<address>\" \"<label>\"      set a label for a wallet address");
     println!("  backupwallet \"<destination>\"        backup the wallet.dat file");
     println!("  encryptwallet \"<password>\"          encrypt the wallet with a password");
-    println!("  walletpassphrase \"<password>\"       unlock the wallet (for testing)");
+    println!("  walletpassphrase \"<password>\" [secs] unlock the wallet, optionally locking again after [secs] seconds");
+    println!("  walletlock                          lock the wallet (forget the password held in memory)");
     println!(
         "  getaddtowallet                      use the default wallet address as the mining target"
     );
