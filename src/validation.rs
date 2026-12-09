@@ -113,14 +113,15 @@ pub fn rule_message_format(tx: &Transaction) -> Result<(), ValidationError> {
     }
 
     // Payload must be valid hex and valid UTF-8.
-    if tx.extract_message().is_none() {
-        return Err(ValidationError::new(
-            "E054",
-            "message transaction payload is not valid hex-encoded UTF-8",
-        ));
-    }
-
-    let msg = tx.extract_message().unwrap();
+    let msg = match tx.extract_message() {
+        Some(m) => m,
+        None => {
+            return Err(ValidationError::new(
+                "E054",
+                "message transaction payload is not valid hex-encoded UTF-8",
+            ))
+        }
+    };
     if msg.len() > rules::max_message_len_latest() {
         return Err(ValidationError::new(
             "E054",

@@ -63,3 +63,36 @@ Note: both fixes leave the validation result of an existing chain unchanged (the
 | Uncles: the reward is taken from the subsidy, ancestry is checked in `connect_block` on every path (mining, sync, reorg, reindex), a duplicate uncle is rejected (E079) | Safe |
 | An old `Cargo.lock` still contained the `ml-dsa` package and not `ed25519-dalek`, so a `--locked` build failed | Fixed: the current `Cargo.lock` contains `ed25519-dalek` and no `ml-dsa` |
 | **A node that listens on `0.0.0.0:<port>` refused ALL outgoing connections to other peers on the same port (the self-connection check was too wide), so a node on the default port could never connect to a seed** | **Bug, fixed** in `attempt_connect` and `try_feeler`: only a loopback or unspecified address on the node's own port is refused |
+
+## Follow-up review of coin creation and crash paths (manual, no compilation)
+
+This round was a read-only review of the code paths that create money or can stop a node. Nothing was compiled or run.
+
+### Money creation: checked and found safe
+
+| Check | Result |
+|---|---|
+| Total money conservation | `connect_block` compares the change of balances plus immature rewards of all touched accounts (`pending_supply_delta`) with `calculate_reward(block.index)`. It uses the height, not the `subsidy` field of the block, so a block that lies about its reward, its fees or its uncles is refused before anything is written |
+| Reward fields | `rule_block_subsidy` and `rule_block_reward` check `subsidy`, `reward = subsidy - uncle rewards + fees`; a wrong `total_fees` also breaks the conservation check above |
+| Account transition | `apply_tx_to_account` uses `checked_add`, `checked_sub` and a nonce check; self-transfers are only allowed for message transactions and net to minus the fee |
+| Uncles | The uncle reward comes out of the same subsidy; the count is limited by the rules and ancestry is checked on every connect path |
+| Duplicate transactions in a block | Rejected (E025), which also closes the duplicated-last-leaf Merkle ambiguity |
+| Mempool accounting | Running per-sender nonce and a `u128` spending budget; no overflow |
+
+No way to create coins from nothing was found.
+
+### Crash paths: hardening done (no consensus change)
+
+| File | Problem | Fix |
+|---|---|---|
+| `src/utils.rs` `now_millis` | `unwrap()` on the system clock; a clock set before 1970 would panic | Returns 0 instead |
+| `src/validation.rs` message transactions | `extract_message()` was called twice, the second time with `unwrap()` | One `match`, no `unwrap()` |
+| `src/rpc.rs` `testmempoolaccept` | `is_none()` check followed by `unwrap()` | One `match`, no `unwrap()` |
+
+The other `unwrap()`, `expect()` and slice sites outside the tests were read one by one (P2P decoding, block index records, header responses, reorganization, RPC height lookups). Each one is guarded by a length or bounds check earlier on the same path, or only runs at start-up on local configuration.
+
+### Open points (not changed)
+
+- The state database and the trie use `Mutex::lock().unwrap()`. If some thread ever panics while holding a lock, later accesses panic too (the node stops working until restarted). This is a fail-stop choice; recovering from a poisoned lock could expose a half-updated trie.
+- Difficulty only changes every 2,400 blocks (as in Bitcoin). A sudden loss of most of the hashrate slows the chain until the next retarget. A per-block algorithm would be a consensus change and needs its own activation height and announcement.
+- Memory limits are generous (mempool 300 MB, read buffers 512 MB in total, 100 orphan blocks); lower them on small machines if needed.

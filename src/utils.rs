@@ -9,10 +9,11 @@ use serde::{Deserialize, Deserializer, Serializer};
 
 /// Return the current Unix timestamp in milliseconds.
 pub fn now_millis() -> u128 {
+    // A clock set before 1970 gives 0 instead of a panic.
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 /// Format a `u64` amount (in Aldian, the smallest unit) as a human-readable

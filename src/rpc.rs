@@ -1752,17 +1752,16 @@ impl RpcHandler {
 
         let chain = self.state.chain.blocking_read();
 
-        let tx = chain.mempool.iter().find(|t| t.txid == txid).cloned();
-
-        if tx.is_none() {
-            return RpcResponse::ok(json!([{
-                "txid": txid,
-                "allowed": false,
-                "reject-reason": "transaction not found in mempool"
-            }]));
-        }
-
-        let tx = tx.unwrap();
+        let tx = match chain.mempool.iter().find(|t| t.txid == txid).cloned() {
+            Some(t) => t,
+            None => {
+                return RpcResponse::ok(json!([{
+                    "txid": txid,
+                    "allowed": false,
+                    "reject-reason": "transaction not found in mempool"
+                }]));
+            }
+        };
 
         match validation::validate_transaction(&chain, &tx) {
             Ok(_) => {

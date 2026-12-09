@@ -10,6 +10,9 @@ The full release notes are in `docs/release-history/`.
 - Project metadata files: `rust-toolchain.toml`, `tombi.toml`, `deny.toml`, `.cargo/`, `.config/nextest.toml`, `.gitattributes`, `.editorconfig`, `.typos.toml`, `Dockerfile`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue and pull request templates, `CODEOWNERS` and Dependabot configuration.
 - Logo set under `contrib/` (SVG, PNG and XPM) and `assets/` branding notes.
 
+### Fixed
+- Removed three `unwrap()` calls that a bad clock or an unusual call order could turn into a panic (`now_millis`, message transaction validation, `testmempoolaccept`).
+
 ### Changed
 - Default data directory follows the operating system: `~/.xepay` on Linux and other Unix, `~/Library/Application Support/Xepay` on macOS, `%APPDATA%\Xepay` on Windows (an existing `~/.xepay` keeps being used on macOS and Windows). `-datadir` and `XEPC_DATADIR` still override it.
 - `nix` is now a Unix-only dependency; the node has a portable shutdown handler (Ctrl+C) and a Windows background mode (`-daemon`) so it can be built on Windows. Not yet built or tested on Windows.
