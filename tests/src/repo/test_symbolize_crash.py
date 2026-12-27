@@ -54,6 +54,14 @@ class SymbolizeTests(unittest.TestCase):
         with open(os.path.join(ROOT, "node", "src", "mod.rs"), encoding="utf-8") as f:
             self.assertIn('#[cfg(target_os = "linux")]\npub mod segv_trace;', f.read())
 
+    def test_32_bit_arm_does_not_link_to_the_unwind_macro(self):
+        # On 32-bit ARM `_Unwind_GetIP` is a C macro, so linking to it fails (the armhf build did).
+        with open(os.path.join(ROOT, "node", "src", "segv_trace.rs"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('#[cfg(not(target_arch = "arm"))]\n    fn _Unwind_GetIP', src)
+        self.assertIn('#[cfg(target_arch = "arm")]\n    fn _Unwind_VRS_Get', src)
+        self.assertEqual(src.count("_Unwind_GetIP(ctx)"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

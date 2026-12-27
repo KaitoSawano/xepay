@@ -33,7 +33,49 @@ extern "C" {
         trace: extern "C" fn(*mut c_void, *mut c_void) -> i32,
         arg: *mut c_void,
     ) -> i32;
+    #[cfg(not(target_arch = "arm"))]
     fn _Unwind_GetIP(ctx: *mut c_void) -> usize;
+    #[cfg(target_arch = "arm")]
+    fn _Unwind_VRS_Get(
+        ctx: *mut c_void,
+        class: i32,
+        regno: u32,
+        representation: i32,
+        value: *mut c_void,
+    ) -> i32;
+}
+
+/// The instruction pointer of an unwinder frame.
+///
+/// On 32-bit ARM (the EHABI unwinder) `_Unwind_GetIP` is a C macro, not a function, so linking to
+/// it fails. The macro reads core register 15 (the program counter) through `_Unwind_VRS_Get`
+/// and clears the Thumb bit; the same is done here.
+///
+/// # Safety
+/// `ctx` must be the context the unwinder passed to its callback.
+#[cfg(not(target_arch = "arm"))]
+unsafe fn frame_ip(ctx: *mut c_void) -> usize {
+    _Unwind_GetIP(ctx)
+}
+
+/// See the other `frame_ip`.
+///
+/// # Safety
+/// `ctx` must be the context the unwinder passed to its callback.
+#[cfg(target_arch = "arm")]
+unsafe fn frame_ip(ctx: *mut c_void) -> usize {
+    const UVRSC_CORE: i32 = 0; // _UVRSC_CORE
+    const UVRSD_UINT32: i32 = 0; // _UVRSD_UINT32
+    const PC: u32 = 15;
+    let mut value: u32 = 0;
+    _Unwind_VRS_Get(
+        ctx,
+        UVRSC_CORE,
+        PC,
+        UVRSD_UINT32,
+        &mut value as *mut u32 as *mut c_void,
+    );
+    (value & !1) as usize
 }
 
 /// Called by the unwinder for every frame. Returning 5 (`_URC_END_OF_STACK`) stops the walk.
@@ -44,7 +86,7 @@ extern "C" fn collect(ctx: *mut c_void, arg: *mut c_void) -> i32 {
         return 5;
     }
     // SAFETY: `ctx` is the context the unwinder hands to its callback.
-    frames.ips[frames.n] = unsafe { _Unwind_GetIP(ctx) };
+    frames.ips[frames.n] = unsafe { frame_ip(ctx) };
     frames.n += 1;
     0
 }
