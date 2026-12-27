@@ -172,3 +172,48 @@ Remaining design facts (not bugs): a panic in the P2P task stops the whole proce
 - `walletpassphrase` starts a sleeping thread per call (authenticated callers only). Repeated calls with a long timeout hold one thread each.
 - Lookups by hash use `Blockchain::block_by_hash`. Scans of the mempool (`mempool.iter().any(..)`) remain; they are bounded by the mempool size limit and by the 1,000-item cap per message.
 - Not done, because it needs a new dependency: zeroing keys and the passphrase in memory, a memory-hard key derivation function (Argon2id).
+
+## Strict audit, round 1 (manual, no compilation): block validation, reorganization, P2P decoding, mempool, RPC
+
+### Fixed (no activation height needed: the rules already existed)
+
+| # | File | Problem | Impact | Fix |
+|---|------|---------|--------|-----|
+| 1 | `p2p/src/relay/sync.rs` `validate_block_structural` | The transaction root (E065) and receipt root (E066) were checked only for blocks that extend the tip | A block with wrong roots was refused on the tip path but could win a reorganization (possible split between nodes) | The side-branch path runs `rule_block_roots` too; test `side_branch_roots_test` |
+| 2 | `p2p/src/relay/admission.rs` `cheap_checks` | The orphan and clock pools checked hash, difficulty and work only; from the state-root height the hash covers only the header | A foreign body under a real header (real work) could take the place of the real block in the pool | Merkle root, transaction root, receipt root and every txid are checked before the work check; test in `pool_admission_test` |
+| 3 | `p2p/src/network.rs` | Queued transactions released by a new block were never announced to peers | They stayed local (the docs said they were announced) | `Blockchain::promoted_unannounced`, drained after each block; tests in `txpool_test` |
+| 4 | `chain/src/txpool.rs` `promote_queued` | One mempool scan per queued entry (up to 1,024 x 20,000) for every accepted transaction, under the chain lock | CPU waste with a full queue | One scan per round, same result |
+| 5 | `p2p/src/network.rs` | Text of a peer `reject` message was logged raw | Control characters could forge log lines | Logged with `{:?}` |
+| 6 | `rpc/src/rpc.rs` `select_source_address` | `sendtoaddress` with an explicit `from` and too little mature balance silently spent from another address | Surprising spend | It returns an error |
+
+### Read and found safe
+
+`validate_block` and `validate_block_transactions` (nonce, balance, overflow and self-send logic), `validate_header_only` and the header difficulty path, `rollback_inner`, `restore_chain`, `switch_branch` and `apply_new_branch`, the P2P message decoder (counts and lengths are checked before use), the transaction handler (rate limit, rejection), mempool admission, RBF and eviction, and the RPC server (head and body limits, timeouts, constant-time login, login before the body is read).
+
+### Round 2: storage, recovery, block building, secrets in `Debug` and P2P load
+
+| # | File | Problem | Impact | Fix |
+|---|------|---------|--------|-----|
+| 7 | `storage/src/mod.rs` `load_chain` | Transactions loaded from the saved mempool had no arrival time | They never expired (`MEMPOOL_EXPIRY_SECS`) | They get the time of the start (`mempool_stamps`, unit test) |
+| 8 | `storage/src/blocks/block_store.rs` `append_to_file` | A record cut off by a failed write (disk full) stayed in the file | The next blocks were appended behind it; `repair_index` stops a file at its first damaged record and would lose them | The file is cut back to the start of the record |
+| 9 | `storage/src/blocks/block_store.rs` `write_block` | A failed index read counted as "block not stored" | A second record and a changed status for a block that is stored | The read error is returned |
+| 10 | `chain/src/blockchain.rs` `build_candidate_inner` | Every candidate transaction was checked with a scan of the whole chain (`is_txid_in_chain`) | A block template cost O(candidates x chain) under the chain lock | Removed; the exact nonce rule (E022) already refuses a transaction that is in the chain; block validation is unchanged; test in `txpool_test` |
+| 11 | `KeyPair`, `Wallet`, `WalletEntry` | `#[derive(Debug)]` would print secret keys and the passphrase | Leak through a `{:?}` or a failed `assert_eq!` (nothing printed them) | Manual `Debug` that hides them; unit tests |
+| 12 | `p2p/src/network.rs` `inv`, `getdata` | One linear scan of the mempool per txid of a message; `getdata` had no rate limit | One peer could keep the single network loop busy (1,000 x 20,000 comparisons per message) | One pass per message; `getdata` counts with `inv` |
+| 13 | `p2p/src/session/handshake.rs` | A second `version` message was accepted | The peer's data changed, an extra `verack` per copy, the handshake timer refreshed (an inbound slot could be held) | A second `version` is refused; unit test |
+| 14 | `rpc/src/rpc.rs` `RpcServer::new` | The "loopback only" check was `starts_with("127.0.0.1")` or `starts_with("localhost")` | A bind address like `localhost.example.com:7554` or `127.0.0.1.example.com:7554` passed the check (and `[::1]:7554` was refused) | `is_loopback_rpc_addr` parses the address: loopback IP, or exactly `localhost`; test in `rpc_hardening_test` |
+| 15 | `p2p/src/network.rs` `BroadcastBlock` | Queued transactions released by a locally made block (`submitblock`, `generatetoaddress`, miner) were announced only after the next block from a peer | A node that mines or submits blocks itself kept released transactions from its peers; the noted list stayed until then | `announce_promoted_transactions` after the block announcement (`try_write`, never waits for an RPC thread) |
+| 16 | `rpc/src/handlers/wallet.rs` `getcreatewallet`, `getcreatewalletbech32`, `importprivkey` | `Wallet::load_default().unwrap_or_else(` empty wallet `)`: any read error gave an empty wallet, which the following save wrote over `wallet.dat` | A damaged or briefly unreadable wallet file was replaced by a wallet with one key; the old keys were lost (only a backup helps) | A missing file gives a new wallet; a file that exists and cannot be read is an error and stays as it is (`load_wallet_for_change`); source test |
+| 17 | `rpc/src/handlers/wallet.rs` (the five calls that save the wallet) | Load, change and save without a lock, one thread per RPC connection | Two calls at the same moment: the second save drops the key that the first call had just returned | One process-wide lock (`wallet_write_guard`) around the five calls; source test |
+| 18 | `p2p/src/discovery/addr_book.rs` `is_acceptable_peer_addr` | An IPv6 address that stands for an IPv4 address (`::ffff:a.b.c.d`) was checked as IPv6 | `[::ffff:127.0.0.1]:7555` or a LAN address in an `addr` message or a DNS answer entered the address book; a dual-stack socket dials the IPv4 address | The mapped address gets the IPv4 rules; test cases added in `wire_hardening_test` |
+
+Read and found safe: `AddrBook`, anchors, DNS seed code, `addnode` parsing and NAT-PMP (answers are length, opcode and sender checked), the RPC wallet handlers other than the two fixes above (`walletpassphrase` timer generation, `dumpprivkey`, `backupwallet`), the block download state (`PeerSyncState`, `SyncState` in-flight, orphan, future and side pools: all bounded by count and bytes), the read loop and frame parsing (`drain_read_buffer`, `max_payload_for`, the 2 ms poll), `handle_block`, the RPC handlers `sendtoaddress`, `sendmessage`, `getmessages`, `submitblock`, `generatetoaddress`, `getmempoolinfo`, `getsupplyinfo`, `block_store.rs` (magic, size and hash checks on read), `undo.rs`, `reorg_journal.rs` (journal phases, idempotent recovery), `repair.rs`, `load_chain`, `recover_state` (tip marker cases, rebuild marker), `rebuild_state_upto`, the snapshot decoder and `load_into`, `connect_block` (supply check, state root check), the retarget view code, wallet encryption and file code, the miner binary and the stratum server, `state.rs` (batch, commit, rollback, supply delta), `trie.rs`, `addr_index.rs`, the ban list and peer scoring, the shutdown path of `xepayd`.
+
+### Open points
+
+- `getrawtransaction`, `decoderawtransaction` and `getmessages` scan the whole active chain under the read lock (no transaction index). The RPC is local and authenticated, so this is a cost, not an exposure; an index would be a feature.
+- The set `blocks_received` keeps the hash of an orphan until it connects; an orphan that is evicted leaves its hash behind. It is bounded by the download window (1,024 hashes).
+- Not compiled and not fuzzed by the auditor; run the tests and the fuzz targets.
+- The cut-back of a failed record (#8) has no test: a full disk cannot be simulated portably.
+- `repair_index` chooses the heaviest branch in the files. If the whole index was lost, a branch that was refused earlier (and was marked invalid only in the index) is a candidate again; it needs more work than the real chain, so this is not practical to exploit.
+

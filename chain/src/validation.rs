@@ -1398,7 +1398,8 @@ pub fn validate_block_transactions(
             };
             overlay_balances.insert(tx.to.clone(), new_to);
         } else {
-            // Refund the self-send amount back to sender (fee is burned).
+            // Refund the self-send amount back to sender. The fee stays deducted; it
+            // reaches the miner of the block through the block reward.
             let refunded = new_from
                 .checked_add(tx.amount)
                 .ok_or_else(|| ValidationError::new("E024", "self-send refund overflow"))?;

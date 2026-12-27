@@ -44,6 +44,12 @@ pub fn handle_version(peer: &mut Peer, msg: &VersionMessage) -> Result<(), Strin
         return Err("version received in the wrong state".into());
     }
 
+    // One version message per connection: a second one would change what the peer told us
+    // (nonce, user agent, height) and make us answer with another verack.
+    if peer.protocol_version != 0 {
+        return Err("duplicate version message".into());
+    }
+
     if msg.protocol_version < PROTOCOL_VERSION {
         return Err(format!(
             "peer protocol version {} is below the minimum {}",
@@ -142,6 +148,27 @@ mod tests {
         handle_version(&mut peer, &msg).unwrap();
         assert!(handle_verack(&mut peer).unwrap());
         assert_eq!(peer.state, PeerState::Connected);
+    }
+
+    #[test]
+    fn a_second_version_message_is_rejected() {
+        let mut peer = dummy_peer();
+        let msg = VersionMessage {
+            protocol_version: PROTOCOL_VERSION,
+            services: 0,
+            timestamp: 0,
+            addr_recv: NetAddr::from_socket(peer.addr),
+            addr_from: NetAddr::from_socket(peer.addr),
+            nonce: peer.local_nonce.wrapping_add(1),
+            user_agent: "/test/".into(),
+            start_height: 0,
+            relay: true,
+        };
+        handle_version(&mut peer, &msg).unwrap();
+        let mut again = msg.clone();
+        again.user_agent = "/changed/".into();
+        assert!(handle_version(&mut peer, &again).is_err());
+        assert_eq!(peer.user_agent, "/test/");
     }
 
     #[test]

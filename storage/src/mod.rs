@@ -367,6 +367,8 @@ fn load_chain_with(allow_repair: bool) -> std::io::Result<Blockchain> {
     }
 
     let mempool = load_mempool().unwrap_or_default();
+    // The file keeps no times: without a stamp a loaded transaction would never expire.
+    let mempool_timestamps = mempool_stamps(&mempool, (crate::utils::now_millis() / 1000) as u64);
 
     // Check the reindex mode.
     let reindex_requested = std::env::var("XEPAY_REINDEX").is_ok();
@@ -389,8 +391,9 @@ fn load_chain_with(allow_repair: bool) -> std::io::Result<Blockchain> {
         mempool,
         balances: std::collections::HashMap::new(),
         nonces: std::collections::HashMap::new(),
-        mempool_timestamps: std::collections::HashMap::new(),
+        mempool_timestamps,
         queued: Vec::new(),
+        promoted_unannounced: Vec::new(),
         addresses: Vec::new(),
         state,
         fault: None,
@@ -512,6 +515,18 @@ fn load_chain_with(allow_repair: bool) -> std::io::Result<Blockchain> {
     chain.prune_mempool_after_block();
 
     Ok(chain)
+}
+
+/// The arrival time (in seconds) of every transaction of a mempool that was loaded from disk:
+/// the time of the start. They can then expire like any other (`evict_expired_transactions`).
+pub fn mempool_stamps(
+    mempool: &[crate::transaction::Transaction],
+    now_secs: u64,
+) -> std::collections::HashMap<String, u64> {
+    mempool
+        .iter()
+        .map(|t| (t.txid.clone(), now_secs))
+        .collect()
 }
 
 /// Return a description of the first structural problem in the loaded
@@ -936,4 +951,21 @@ pub fn load_mempool() -> std::io::Result<Vec<crate::transaction::Transaction>> {
     let v: Vec<crate::transaction::Transaction> =
         serde_json::from_str(&data).map_err(Error::other)?;
     Ok(v)
+}
+
+#[cfg(test)]
+mod mempool_stamp_tests {
+    use super::mempool_stamps;
+    use crate::transaction::Transaction;
+
+    #[test]
+    fn every_loaded_transaction_gets_the_start_time() {
+        let a = Transaction::new("GENESIS", "GENESIS", 1, 1, 0);
+        let b = Transaction::new("GENESIS", "GENESIS", 2, 1, 1);
+        let stamps = mempool_stamps(&[a.clone(), b.clone()], 1_700_000_000);
+        assert_eq!(stamps.len(), 2);
+        assert_eq!(stamps.get(&a.txid), Some(&1_700_000_000));
+        assert_eq!(stamps.get(&b.txid), Some(&1_700_000_000));
+        assert!(mempool_stamps(&[], 5).is_empty());
+    }
 }

@@ -35,6 +35,14 @@ pub fn is_acceptable_peer_addr(addr: &SocketAddr, allow_private: bool) -> bool {
             allow_private || !ip.is_private()
         }
         IpAddr::V6(ip) => {
+            // `::ffff:127.0.0.1` is the IPv4 address 127.0.0.1 in another notation, and a dual-stack
+            // socket dials it as such. It gets the rules of the IPv4 address it stands for.
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_acceptable_peer_addr(
+                    &SocketAddr::new(IpAddr::V4(v4), addr.port()),
+                    allow_private,
+                );
+            }
             let first = ip.segments()[0];
             if ip.is_unspecified()
                 || ip.is_loopback()

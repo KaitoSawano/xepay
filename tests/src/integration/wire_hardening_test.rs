@@ -153,6 +153,11 @@ fn addresses_learned_from_peers_must_be_public_unless_private_is_allowed() {
         "[ff02::1]:7555",
         "[fe80::1]:7555",
         "8.8.8.8:0",
+        // IPv4 addresses written as IPv6 (a dual-stack socket dials the IPv4 address)
+        "[::ffff:127.0.0.1]:7555",
+        "[::ffff:0.0.0.0]:7555",
+        "[::ffff:169.254.1.1]:7555",
+        "[::ffff:224.0.0.1]:7555",
     ] {
         assert!(!ok(&a(bad), true), "{} must be refused", bad);
         assert!(!ok(&a(bad), false), "{} must be refused", bad);
@@ -162,11 +167,18 @@ fn addresses_learned_from_peers_must_be_public_unless_private_is_allowed() {
         "172.16.0.9:7555",
         "192.168.1.5:7555",
         "[fd00::5]:7555",
+        "[::ffff:10.1.2.3]:7555",
+        "[::ffff:192.168.1.5]:7555",
     ] {
         assert!(!ok(&a(private), false), "{} is private", private);
         assert!(ok(&a(private), true), "{} allowed on a LAN", private);
     }
-    for public in ["8.8.8.8:7555", "93.184.216.34:7555", "[2606:4700::1]:7555"] {
+    for public in [
+        "8.8.8.8:7555",
+        "93.184.216.34:7555",
+        "[2606:4700::1]:7555",
+        "[::ffff:8.8.8.8]:7555",
+    ] {
         assert!(ok(&a(public), false), "{} is public", public);
     }
 }

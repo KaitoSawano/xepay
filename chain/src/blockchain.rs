@@ -545,6 +545,9 @@ pub struct Blockchain {
     /// Transactions that wait for an earlier nonce of the same sender (see `chain/src/txpool.rs`).
     /// Policy only: not part of consensus, not saved, not relayed.
     pub queued: Vec<crate::chain::txpool::QueuedTx>,
+    /// Txids that left the queue for the mempool because a new block filled their nonce gap.
+    /// The network layer announces them to peers (`take_promoted_for_relay`). Policy only.
+    pub promoted_unannounced: Vec<String>,
     pub addresses: Vec<String>,
     pub state: StateDB,
     /// Set when the chain, the state database and the block index may no
@@ -651,6 +654,7 @@ impl Blockchain {
             nonces: std::collections::HashMap::new(),
             mempool_timestamps: std::collections::HashMap::new(),
             queued: Vec::new(),
+            promoted_unannounced: Vec::new(),
             addresses: vec!["GENESIS".to_string()],
             state,
             fault: None,
@@ -1191,7 +1195,8 @@ impl Blockchain {
     pub fn prune_mempool_after_block(&mut self) {
         let removed = self.prune_mempool_with_reasons();
         // The new tip may have filled a gap for a queued transaction, or made one stale.
-        self.refresh_queue();
+        let promoted = self.refresh_queue();
+        self.note_promoted_for_relay(promoted);
         if removed.is_empty() {
             return;
         }
@@ -1757,7 +1762,10 @@ impl Blockchain {
                 None => continue,
             };
 
-            let accepted = !(validation::is_special_tx(&tx) || self.is_txid_in_chain(&tx.txid))
+            // No scan of the whole chain for the txid: it holds the sender and the nonce, and the
+            // exact nonce rule (E022) in `validate_tx_for_block` already refuses a transaction
+            // that is in the chain. (A scan per candidate made every template slow on a long chain.)
+            let accepted = !validation::is_special_tx(&tx)
                 && validation::validate_tx_for_block(self, &tx, next_index).is_ok()
                 && match fees.checked_add(tx.fee) {
                     // The state is only touched when the fee total still fits in u64.

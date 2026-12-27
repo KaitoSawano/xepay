@@ -685,6 +685,19 @@ class NodeSourceTests(unittest.TestCase):
         self.assertGreater(len(used), 30)
         self.assertEqual(used - set(x.METHODS), set())
 
+    def test_the_wallet_file_is_never_replaced_by_an_empty_wallet_and_never_written_in_parallel(self):
+        """A wallet that cannot be read must stop the call, and the five calls that save wallet.dat take one lock."""
+        text = read("rpc/src/handlers/wallet.rs")
+        self.assertNotIn("unwrap_or_else(|_| Wallet {", text)
+        self.assertIn("fn load_wallet_for_change()", text)
+        self.assertIn("path.try_exists()", text)
+        self.assertEqual(text.count("w.save_default()"), 5)
+        self.assertEqual(text.count("let _wallet_guard = wallet_write_guard();"), 5)
+        for name in ("m_getcreatewallet(", "m_getcreatewalletbech32(", "m_importprivkey(",
+                     "m_encryptwallet(", "m_setlabel("):
+            start = text.index("fn " + name)
+            self.assertIn("wallet_write_guard()", text[start:start + 300], name)
+
     def test_the_protocol_has_not_changed(self):
         rpc = read_rpc()
         self.assertIn("pub struct RpcResponse", rpc)
@@ -703,7 +716,10 @@ class NodeSourceTests(unittest.TestCase):
         self.assertIn('format!("__cookie__:{}", random)', rpc)
 
     def test_the_node_is_only_reachable_on_loopback(self):
-        self.assertIn("starts_with(\"127.0.0.1\") || cfg.rpc_addr.starts_with(\"localhost\")", read_rpc())
+        rpc = read_rpc()
+        self.assertIn("if !is_loopback_rpc_addr(&cfg.rpc_addr)", rpc)
+        # a prefix test lets `localhost.example.com` through
+        self.assertNotIn("rpc_addr.starts_with(", rpc)
 
     def test_whole_number_parameters_are_read_by_the_helper_that_accepts_text(self):
         """The client sends fees and heights as numbers, the CLI as text: the node reads both."""

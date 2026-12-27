@@ -19,20 +19,48 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+/// Only one RPC connection at a time may read, change and write `wallet.dat`. Every connection has
+/// its own thread; without this, two `getnewaddress` calls at the same moment both load the same
+/// wallet and the second save drops the key of the first. That address would already be handed out.
+static WALLET_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn wallet_write_guard() -> std::sync::MutexGuard<'static, ()> {
+    // The lock protects no data, so a panic of an earlier holder leaves nothing to repair.
+    WALLET_WRITE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The wallet that a call is going to change and save. A new empty wallet is made ONLY when there
+/// is no `wallet.dat`. A file that exists but cannot be read (damaged, permissions, a read error)
+/// is an error: the save that follows would replace it with a wallet that has one key, and every
+/// key that was in the file would be gone.
+fn load_wallet_for_change() -> Result<Wallet, String> {
+    let path = datadir::wallet_path();
+    match path.try_exists() {
+        Ok(false) => Ok(Wallet::new()),
+        Ok(true) => Wallet::load_default().map_err(|e| {
+            format!(
+                "wallet.dat exists but cannot be read ({}); it was left unchanged",
+                e
+            )
+        }),
+        Err(e) => Err(format!(
+            "cannot check wallet.dat ({}); it was left unchanged",
+            e
+        )),
+    }
+}
+
 impl RpcHandler {
     pub(in crate::rpc) fn m_getcreatewallet(&mut self) -> RpcResponse {
+        let _wallet_guard = wallet_write_guard();
         if let Err(e) = datadir::ensure_dirs() {
             return RpcResponse::err(&format!("failed to prepare datadir: {}", e));
         }
 
-        let mut w = Wallet::load_default().unwrap_or_else(|_| Wallet {
-            entries: Vec::new(),
-            created_at: now_millis(),
-            encrypted: false,
-            salt: String::new(),
-            nonce: String::new(),
-            cached_password: None,
-        });
+        let mut w = match load_wallet_for_change() {
+            Ok(w) => w,
+            Err(e) => return RpcResponse::err(&e),
+        };
 
         if w.encrypted {
             let pass_opt = self.state.wallet_password.blocking_read().clone();
@@ -69,18 +97,15 @@ impl RpcHandler {
     }
 
     pub(in crate::rpc) fn m_getcreatewalletbech32(&mut self) -> RpcResponse {
+        let _wallet_guard = wallet_write_guard();
         if let Err(e) = datadir::ensure_dirs() {
             return RpcResponse::err(&format!("failed to prepare datadir: {}", e));
         }
 
-        let mut w = Wallet::load_default().unwrap_or_else(|_| Wallet {
-            entries: Vec::new(),
-            created_at: now_millis(),
-            encrypted: false,
-            salt: String::new(),
-            nonce: String::new(),
-            cached_password: None,
-        });
+        let mut w = match load_wallet_for_change() {
+            Ok(w) => w,
+            Err(e) => return RpcResponse::err(&e),
+        };
 
         if w.encrypted {
             let pass_opt = self.state.wallet_password.blocking_read().clone();
@@ -308,6 +333,7 @@ pub(in crate::rpc) fn m_getlistwallet(chain_arc: Arc<RwLock<Blockchain>>) -> Rpc
 }
 
 pub(in crate::rpc) fn m_importprivkey(req: &RpcRequest) -> RpcResponse {
+    let _wallet_guard = wallet_write_guard();
     let secret = match req.params.first().and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => return RpcResponse::err("importprivkey requires a private key"),
@@ -333,14 +359,10 @@ pub(in crate::rpc) fn m_importprivkey(req: &RpcRequest) -> RpcResponse {
         return RpcResponse::err("private key must be 64 hexadecimal characters");
     }
 
-    let mut w = Wallet::load_default().unwrap_or_else(|_| Wallet {
-        entries: Vec::new(),
-        created_at: now_millis(),
-        encrypted: false,
-        salt: String::new(),
-        nonce: String::new(),
-        cached_password: None,
-    });
+    let mut w = match load_wallet_for_change() {
+        Ok(w) => w,
+        Err(e) => return RpcResponse::err(&e),
+    };
 
     if w.encrypted {
         return RpcResponse::err("wallet is encrypted. Use walletpassphrase to unlock it first.");
@@ -414,6 +436,7 @@ pub(in crate::rpc) fn m_importprivkey(req: &RpcRequest) -> RpcResponse {
 }
 
 pub(in crate::rpc) fn m_encryptwallet(req: &RpcRequest) -> RpcResponse {
+    let _wallet_guard = wallet_write_guard();
     let pass = match req.params.first().and_then(|v| v.as_str()) {
         Some(p) => p.to_string(),
         None => return RpcResponse::err("encryptwallet requires a password"),
@@ -470,6 +493,7 @@ pub(in crate::rpc) fn m_getaddressinfo(req: &RpcRequest) -> RpcResponse {
 }
 
 pub(in crate::rpc) fn m_setlabel(req: &RpcRequest) -> RpcResponse {
+    let _wallet_guard = wallet_write_guard();
     let addr = match req.params.first().and_then(|v| v.as_str()) {
         Some(a) => a.to_string(),
         None => return RpcResponse::err("setlabel requires an address"),

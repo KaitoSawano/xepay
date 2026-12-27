@@ -6,7 +6,8 @@ XEPAY CHAIN handles money, so security reports are taken seriously. Thank you fo
 
 | Version | Supported |
 |---|---|
-| 0.1.x (current) | Yes |
+| 0.3.x (current) | Yes |
+| 0.2.x and older | No, please upgrade |
 
 Only the latest release and the `main` branch receive security fixes.
 

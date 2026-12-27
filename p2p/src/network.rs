@@ -509,6 +509,7 @@ impl Network {
                 self.inv.add_block(&hash);
                 println!("[p2p] broadcasting block {}", hash);
                 self.broadcast_block_announcement(&hash);
+                self.announce_promoted_transactions();
             }
             NetworkCommand::BroadcastTransaction(txid) => {
                 self.inv.add_tx(&txid);
@@ -600,6 +601,29 @@ impl Network {
     /// `sendheaders` message is received, so switching the announcement
     /// to `headers` only requires reading the block from the chain and
     /// sending it to the peers whose flag is set.
+    /// A block that was made or submitted on this node (RPC, miner) can release queued
+    /// transactions too. Tell the peers about them, like `handle_block` does for a block
+    /// from the network. `try_write`: when the chain is busy the txids stay noted and go out
+    /// with the next block, so this task never waits for the lock of an RPC thread.
+    fn announce_promoted_transactions(&mut self) {
+        let promoted = match self.chain.try_write() {
+            Ok(mut chain) => chain.take_promoted_for_relay(),
+            Err(_) => return,
+        };
+        if promoted.is_empty() {
+            return;
+        }
+        let mut items = Vec::with_capacity(promoted.len());
+        for txid in promoted {
+            self.inv.add_tx(&txid);
+            items.push(Inventory {
+                inv_type: InvType::Transaction,
+                hash: txid,
+            });
+        }
+        self.broadcast_inv_to_full_relay(&items);
+    }
+
     fn broadcast_block_announcement(&mut self, hash: &str) {
         // the headers-announcement protocol: peers that sent `sendheaders` get the new header
         // directly. Only used when the header alone proves the block
@@ -1683,6 +1707,16 @@ impl Network {
                 }
 
                 let chain = self.chain.read().await;
+                // One pass over the mempool per message (not one per announced txid): a message
+                // can carry 1,000 unknown txids, and the mempool can hold 20,000 transactions.
+                let mempool_ids: HashSet<&str> = if new_items
+                    .iter()
+                    .any(|i| i.inv_type == InvType::Transaction)
+                {
+                    chain.mempool.iter().map(|t| t.txid.as_str()).collect()
+                } else {
+                    HashSet::new()
+                };
                 let mut to_request = Vec::new();
                 for inv in &new_items {
                     if inv.inv_type == InvType::Block {
@@ -1701,7 +1735,7 @@ impl Network {
                             .unwrap_or(false);
 
                         if !is_block_relay {
-                            if chain.mempool.iter().any(|t| t.txid == inv.hash) {
+                            if mempool_ids.contains(inv.hash.as_str()) {
                                 self.inv.add_tx(&inv.hash);
                             } else {
                                 to_request.push(inv.clone());
@@ -1715,6 +1749,25 @@ impl Network {
                 }
             }
             Message::GetData(items) => {
+                {
+                    // `getdata` counts with `inv` (same window): every answer costs a lookup in the
+                    // chain and the mempool, so a peer must not be able to ask without limit.
+                    let conn = match self.connections.get_mut(&id) {
+                        Some(c) => c,
+                        None => return,
+                    };
+                    if conn.last_reset.elapsed().as_secs() >= RATE_LIMIT_WINDOW_SECS {
+                        conn.inv_count = 0;
+                        conn.tx_count = 0;
+                        conn.headers_count = 0;
+                        conn.last_reset = Instant::now();
+                    }
+                    conn.inv_count += 1;
+                    if conn.inv_count > MAX_INV_PER_SECOND {
+                        self.punish(id, 20, "getdata rate limit exceeded").await;
+                        return;
+                    }
+                }
                 if items.len() > MAX_ITEMS_PER_INV_MESSAGE {
                     self.punish(id, 20, "oversized getdata message").await;
                     return;
@@ -1729,6 +1782,15 @@ impl Network {
                 let chain = chain_handle.read().await;
                 let mut asked: HashSet<String> = HashSet::new();
                 let mut not_found: Vec<Inventory> = Vec::new();
+                // One pass over the mempool per message, not one per requested txid.
+                let mempool_by_id: HashMap<&str, &crate::transaction::Transaction> = if items
+                    .iter()
+                    .any(|i| i.inv_type == InvType::Transaction)
+                {
+                    chain.mempool.iter().map(|t| (t.txid.as_str(), t)).collect()
+                } else {
+                    HashMap::new()
+                };
                 for inv in items {
                     if !asked.insert(inv.hash.clone()) {
                         continue; // the same item twice in one request
@@ -1737,11 +1799,9 @@ impl Network {
                         InvType::Block => chain
                             .block_by_hash(&inv.hash)
                             .map(|b| Message::Block(Box::new(b.clone()))),
-                        InvType::Transaction => chain
-                            .mempool
-                            .iter()
-                            .find(|t| t.txid == inv.hash)
-                            .map(|t| Message::Tx(t.clone())),
+                        InvType::Transaction => mempool_by_id
+                            .get(inv.hash.as_str())
+                            .map(|t| Message::Tx((*t).clone())),
                     };
                     match reply {
                         Some(msg) => {
@@ -1890,8 +1950,11 @@ impl Network {
                 code,
                 reason,
             } => {
+                // `command` and `reason` come from the peer: print them with
+                // `{:?}` so control characters (newlines, terminal escapes)
+                // cannot forge log lines.
                 eprintln!(
-                    "[p2p] reject from {}: {} code={} reason={}",
+                    "[p2p] reject from {}: {:?} code={} reason={:?}",
                     id, command, code, reason
                 );
             }
@@ -2235,7 +2298,20 @@ impl Network {
         if let Some(reason) = chain.fault() {
             crate::p2p::sync::halt_node(reason);
         }
+        // Queued transactions that this block released are in the mempool now; tell the peers.
+        let promoted = chain.take_promoted_for_relay();
         drop(chain);
+        if !promoted.is_empty() {
+            let mut items = Vec::with_capacity(promoted.len());
+            for txid in promoted {
+                self.inv.add_tx(&txid);
+                items.push(Inventory {
+                    inv_type: InvType::Transaction,
+                    hash: txid,
+                });
+            }
+            self.broadcast_inv_to_full_relay(&items);
+        }
 
         match outcome {
             Ok(BlockOutcome::Connected) => {

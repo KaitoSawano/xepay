@@ -13,7 +13,9 @@ use xepay::blockchain::Blockchain;
 use xepay::ed25519::{address, keypair::KeyPair};
 use xepay::storage::Account;
 use xepay::transaction::Transaction;
-use xepay::txpool::{Placement, MAX_NONCE_GAP, MAX_QUEUED_TXS_PER_SENDER, QUEUED_TX_LIFETIME_SECS};
+use xepay::txpool::{
+    Placement, MAX_NONCE_GAP, MAX_QUEUED_TXS, MAX_QUEUED_TXS_PER_SENDER, QUEUED_TX_LIFETIME_SECS,
+};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -291,5 +293,61 @@ fn the_normal_case_behaves_like_the_plain_mempool() {
         // the same transaction again: refused like before
         assert!(chain.add_transaction_or_queue(t0).is_err());
         assert_eq!(chain.next_pending_nonce(&from), Some(1));
+    });
+}
+
+#[test]
+#[serial]
+fn released_transactions_are_handed_to_the_relay_once() {
+    with_temp_datadir(|| {
+        let mut chain = Blockchain::new();
+        let (kp, from, to) = funded_pair(&mut chain, RICH);
+        let t0 = signed_tx(&kp, &from, &to, 1_000, FEE, 0);
+        let t0_id = t0.txid.clone();
+        chain.add_transaction_or_queue(t0).expect("pending");
+
+        // one id is in the mempool, one is not (it was mined or dropped meanwhile)
+        chain.note_promoted_for_relay(vec![t0_id.clone(), "00".repeat(32)]);
+        assert_eq!(chain.take_promoted_for_relay(), vec![t0_id]);
+        assert!(
+            chain.take_promoted_for_relay().is_empty(),
+            "an id is handed over only once"
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn the_list_for_the_relay_is_bounded() {
+    with_temp_datadir(|| {
+        let mut chain = Blockchain::new();
+        let ids: Vec<String> = (0..MAX_QUEUED_TXS + 10).map(|i| format!("{:064x}", i)).collect();
+        chain.note_promoted_for_relay(ids);
+        assert_eq!(chain.promoted_unannounced.len(), MAX_QUEUED_TXS);
+        // the newest ids are kept
+        assert_eq!(
+            chain.promoted_unannounced.last().map(String::as_str),
+            Some(format!("{:064x}", MAX_QUEUED_TXS + 9).as_str())
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn a_transaction_that_a_block_already_used_is_not_put_in_a_candidate_again() {
+    with_temp_datadir(|| {
+        let mut chain = Blockchain::new();
+        let (kp, from, to) = funded_pair(&mut chain, RICH);
+        let t0 = signed_tx(&kp, &from, &to, 1_000, FEE, 0);
+        // A block used nonce 0 meanwhile: the account is at nonce 1. The exact nonce rule refuses
+        // the old transaction (the candidate builder does not scan the chain for its txid).
+        set_account(&mut chain, &kp, &from, RICH, 1);
+        let next_index = chain.height() + 1;
+        let subsidy = Blockchain::calculate_reward(next_index);
+        let (txs, fees, _root) = chain
+            .build_block_candidate(vec![t0], &to, next_index, subsidy)
+            .expect("candidate");
+        assert!(txs.is_empty());
+        assert_eq!(fees, 0);
     });
 }

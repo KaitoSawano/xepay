@@ -356,6 +356,26 @@ fn a_block_far_from_the_tip_is_neither_kept_nor_punished() {
 
 #[test]
 #[serial]
+fn a_foreign_body_under_a_real_header_fails_the_cheap_rules() {
+    with_temp_datadir(|| {
+        let (_chain, b2) = node_and_next_block();
+        cheap_checks(&b2).expect("the real block passes");
+        // The header (and so the work) is untouched, only the body is another one. Before the
+        // state-root height the body is part of the hash (E034); from it, the roots catch it (E043).
+        let mut junk = b2.clone();
+        junk.transactions
+            .push(Transaction::new("GENESIS", "GENESIS", 1, 1, 0));
+        let err = cheap_checks(&junk).expect_err("the body does not belong to the header");
+        assert!(
+            err.code == "E043" || err.code == "E034",
+            "unexpected code {}",
+            err.code
+        );
+    });
+}
+
+#[test]
+#[serial]
 fn a_mined_block_passes_the_cheap_rules_and_a_changed_one_does_not() {
     with_temp_datadir(|| {
         let (_chain, b2) = node_and_next_block();

@@ -4,12 +4,12 @@ XEPAY has one file that says which version the software is: **`version/version.r
 the role that a client-version header plays in other node software.
 
 ```rust
-pub const VERSION: &str = "0.2.0";   // MAJOR.MINOR.PATCH
+pub const VERSION: &str = "0.3.0";   // MAJOR.MINOR.PATCH
 ```
 
 Everything that shows a version reads it from there: `getinfo`, `getmetrics`,
 `xepayd --version`, the start-up log line and (through a unit test that keeps them equal) the P2P
-user agent `/xepay:0.2.0/`. `consensus::spec::VERSION` and `consensus::version()` are re-exports,
+user agent `/xepay:0.3.0/`. `consensus::spec::VERSION` and `consensus::version()` are re-exports,
 so existing code keeps working.
 
 ## Three different numbers

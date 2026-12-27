@@ -13,7 +13,8 @@
 //! valid, they only decide what is worth keeping while waiting.
 //!
 //! * `cheap_checks`: the hash matches the contents, the difficulty is not easier than the proof-of-
-//!   work limit, and the work is really there. A block that fails is an invalid block, not an orphan.
+//!   work limit, the body belongs to the header (Merkle root, transaction and receipt roots, txids),
+//!   and the work is really there. A block that fails is an invalid block, not an orphan.
 //! * `index_in_window`: the claimed height is near the tip. The Xephash epoch cache of a height far
 //!   away would have to be built just to look at the block, which is a cheap way to burn CPU.
 //! * `block_bytes` and the `MAX_*_BYTES` budgets: a pool also has a size in bytes, so a few huge
@@ -111,6 +112,16 @@ pub fn rule_nbits_within_limit(block: &Block) -> Result<(), ValidationError> {
 pub fn cheap_checks(block: &Block) -> Result<(), ValidationError> {
     validation::rule_block_hash_consistent(block)?;
     rule_nbits_within_limit(block)?;
+    // The body must belong to the header. From the state-root height the block hash covers only
+    // the header, so without these checks anyone could put a foreign body under a real header
+    // (real work, real hash) and keep the real block out of the pool. The txid covers every
+    // field of a transaction, and the roots cover the txids, so a body that passes is the real
+    // one. All of this is hashing only (no signatures) and runs before the proof-of-work check.
+    validation::rule_block_merkle_root(block)?;
+    validation::rule_block_roots(block)?;
+    for tx in &block.transactions {
+        validation::rule_txid_consistent(tx)?;
+    }
     validation::rule_block_pow(block)
 }
 

@@ -492,10 +492,11 @@ fn select_source_address(
         if bal >= need {
             return Ok(from.to_string());
         }
-        eprintln!(
-            "[rpc] WARNING: explicit from {} has insufficient mature balance ({} ald < {} ald needed), falling back to auto-select",
-            from, bal, need
-        );
+        // The caller named the sender, so never spend from another address of the wallet.
+        return Err(format!(
+            "insufficient mature balance on {}: required {} ald, available {} ald. Fund this address, or omit the `from` argument to let the wallet choose an address.",
+            from, need, bal
+        ));
     }
 
     let mut best: Option<(String, u64)> = None;
@@ -563,6 +564,20 @@ impl RpcState {
     }
 }
 
+/// Does `addr` (`host:port`) point at this computer only? The host must be a loopback IP address
+/// (`127.0.0.0/8`, `::1`) or exactly `localhost`. A prefix test is not enough: names such as
+/// `localhost.example.com` or `127.0.0.1.example.com` start like a local address and resolve to
+/// another computer.
+pub fn is_loopback_rpc_addr(addr: &str) -> bool {
+    if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    match addr.rsplit_once(':') {
+        Some((host, port)) => host.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok(),
+        None => false,
+    }
+}
+
 pub struct RpcServer {
     state: Arc<RpcState>,
     rpc_addr: String,
@@ -580,9 +595,7 @@ impl RpcServer {
         network_cmd_tx: mpsc::Sender<NetworkCommand>,
         network: Network,
     ) -> Self {
-        let is_local =
-            cfg.rpc_addr.starts_with("127.0.0.1") || cfg.rpc_addr.starts_with("localhost");
-        if !is_local {
+        if !is_loopback_rpc_addr(&cfg.rpc_addr) {
             panic!(
                 "SECURITY ERROR: RPC is bound to {} but password and cookie authentication are only safe for local connections. Use an SSH tunnel or a reverse proxy with TLS for remote access.",
                 cfg.rpc_addr

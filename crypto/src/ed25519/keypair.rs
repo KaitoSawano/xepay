@@ -18,13 +18,23 @@ use super::{wipe, ALGO_ED25519, KDF_DOMAIN, PUBLIC_KEY_SIZE, SECRET_KEY_SIZE};
 ///   of key number 0 (the key the account address is made from).
 /// * For a pair returned by `key_at` it is a plain Ed25519 pair: `secret_key`
 ///   is the seed of that single key and can be passed to `sign::sign`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KeyPair {
     pub public_key: Vec<u8>,
     pub secret_key: Vec<u8>,
 }
 
 /// `seed_i = sha3_256(KDF_DOMAIN || master_seed || [algo_id] || index_be)`.
+/// `Debug` never shows the secret key, so a `{:?}` in a log line or a failed `assert_eq!` cannot leak it.
+impl std::fmt::Debug for KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPair")
+            .field("public_key", &hex::encode(&self.public_key))
+            .field("secret_key", &"<hidden>")
+            .finish()
+    }
+}
+
 fn derive_seed(master: &[u8; SECRET_KEY_SIZE], index: u64) -> [u8; 32] {
     let mut buf: Vec<u8> = Vec::with_capacity(KDF_DOMAIN.len() + SECRET_KEY_SIZE + 1 + 8);
     buf.extend_from_slice(KDF_DOMAIN); // domain separation
@@ -134,5 +144,19 @@ impl KeyPair {
 
     pub fn secret_key_hex(&self) -> String {
         hex::encode(&self.secret_key)
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::KeyPair;
+
+    #[test]
+    fn debug_output_hides_the_secret_key() {
+        let kp = KeyPair::generate().expect("keypair");
+        let secret_hex = kp.secret_key_hex();
+        let text = format!("{:?}", kp);
+        assert!(!text.contains(&secret_hex));
+        assert!(text.contains("<hidden>"));
     }
 }

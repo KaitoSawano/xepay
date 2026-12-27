@@ -23,6 +23,8 @@
 //! Replace-by-fee for the mempool already exists (`RBF_MIN_FEE_BUMP_PERCENT`); a queued transaction
 //! can be replaced the same way.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::blockchain::{Blockchain, RBF_MIN_FEE_BUMP_PERCENT};
 use crate::transaction::Transaction;
 use crate::validation;
@@ -174,10 +176,31 @@ impl Blockchain {
         let mut rounds = self.queued.len();
         while rounds > 0 {
             rounds -= 1;
-            let next = self
-                .queued
-                .iter()
-                .position(|q| self.next_pending_nonce(&q.tx.from) == Some(q.tx.nonce));
+            // One pass over the mempool per round (not one per queued entry): the nonces that
+            // are pending, for the senders that have something queued. The result is the same
+            // as asking `next_pending_nonce` for every entry.
+            let next = {
+                let queued_senders: HashSet<&str> =
+                    self.queued.iter().map(|q| q.tx.from.as_str()).collect();
+                let mut used: HashMap<&str, HashSet<u64>> = HashMap::new();
+                for t in &self.mempool {
+                    if queued_senders.contains(t.from.as_str()) {
+                        used.entry(t.from.as_str()).or_default().insert(t.nonce);
+                    }
+                }
+                self.queued.iter().position(|q| {
+                    let mut expected = self.nonce_of(&q.tx.from);
+                    if let Some(set) = used.get(q.tx.from.as_str()) {
+                        while set.contains(&expected) {
+                            expected = match expected.checked_add(1) {
+                                Some(v) => v,
+                                None => return false,
+                            };
+                        }
+                    }
+                    expected == q.tx.nonce
+                })
+            };
             let pos = match next {
                 Some(p) => p,
                 None => break,
@@ -208,6 +231,26 @@ impl Blockchain {
         }
         self.queued = keep;
         self.promote_queued()
+    }
+
+    /// Remember txids that a new block released from the queue, so that the network layer can
+    /// announce them (they were accepted without a peer message and would never be relayed).
+    /// The list is bounded by the size of the queue.
+    pub fn note_promoted_for_relay(&mut self, promoted: Vec<String>) {
+        self.promoted_unannounced.extend(promoted);
+        let len = self.promoted_unannounced.len();
+        if len > MAX_QUEUED_TXS {
+            self.promoted_unannounced.drain(..len - MAX_QUEUED_TXS);
+        }
+    }
+
+    /// Take the txids noted by `note_promoted_for_relay`. A txid that is no longer in the mempool
+    /// (mined or dropped in the meantime) is left out.
+    pub fn take_promoted_for_relay(&mut self) -> Vec<String> {
+        let ids = std::mem::take(&mut self.promoted_unannounced);
+        ids.into_iter()
+            .filter(|id| self.mempool.iter().any(|t| &t.txid == id))
+            .collect()
     }
 
     /// `(pending, queued)` counts, for `txpoolstatus`.

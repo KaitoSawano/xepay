@@ -112,7 +112,10 @@ is bigger than the whole budget is not kept (a side-branch block is on disk anyw
 
 A block is looked at before it is kept in the orphan pool or the clock pool (`cheap_checks`, the same
 functions as the full validation): the hash is the hash of the contents, `nbits` is a valid difficulty
-(not zero, not easier than the proof-of-work limit), and the work is there. A block that fails is
+(not zero, not easier than the proof-of-work limit), the body belongs to the header (Merkle root,
+transaction root and receipt root, and every txid is the hash of its transaction), and the work is there.
+From the state-root height the block hash covers only the header, so without the body checks a foreign
+body under a real header (real work, real hash) could take the place of the real block. A block that fails is
 rejected as invalid and the peer is scored; it is not an orphan. Before this check an orphan was kept
 unseen, so a peer could fill the pool with junk that needed no work, and junk that claimed the hash of a
 real block kept the real block out of the pool (the pool is keyed by hash).

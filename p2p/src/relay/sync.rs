@@ -1145,6 +1145,10 @@ fn validate_block_structural(
     validation::rule_block_chainwork(parent, block)?;
     validation::rule_block_state_root_format(block)?; // state root must be well formed (was skipped for side branches)
     validation::rule_block_merkle_root(block)?;
+    // E065/E066: the transaction root and the receipt root must match the body. A block
+    // on the active tip is checked by `validate_block`; a side-branch block that later
+    // wins a reorganization must meet the same rules, or nodes would disagree.
+    validation::rule_block_roots(block)?;
     validation::rule_block_subsidy(block)?;
     validation::rule_block_total_fees(block)?;
     // Uncle checks that need only the block; the ancestry part runs when the

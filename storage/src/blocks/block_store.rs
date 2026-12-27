@@ -146,7 +146,9 @@ impl BlockStore {
         status: BlockStatus,
         max_file_size: u64,
     ) -> Result<(), String> {
-        if self.index.contains(&block.hash) {
+        // A failed read is an error, not "not stored": writing the block again would add a second
+        // record and overwrite the status the index already holds for it.
+        if self.index.get(&block.hash)?.is_some() {
             return Ok(());
         }
 
@@ -248,8 +250,14 @@ impl BlockStore {
         record.extend_from_slice(magic);
         record.extend_from_slice(&size.to_le_bytes());
         record.extend_from_slice(payload);
-        file.write_all(&record).map_err(|e| e.to_string())?;
-        file.flush().map_err(|e| e.to_string())?;
+        if let Err(e) = file.write_all(&record).and_then(|_| file.flush()) {
+            // A record that was cut off (for example the disk is full) must not stay in the file:
+            // the next block would be appended behind it, and the repair of the index stops reading
+            // a file at its first damaged record, so every later block would be lost to it. The
+            // cut is best effort; the write error is what is reported.
+            let _ = file.set_len(offset);
+            return Err(e.to_string());
+        }
 
         // The block data must be on disk BEFORE the index points to it,
         // otherwise a power loss could leave an index entry that refers to

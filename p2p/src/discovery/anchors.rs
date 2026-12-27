@@ -6,7 +6,7 @@
 //!
 //! Reference implementations maintain up to 2 block-relay-only anchor connections
 //! that persist across restarts. These connections are stored in
-//! anchors.dat and help prevent eclipse attacks [citation:1][citation:5].
+//! anchors.dat and help prevent eclipse attacks.
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -44,7 +44,7 @@ pub fn load_anchors() -> Vec<Anchor> {
 /// Save anchors to disk. This function is called only during a clean
 /// shutdown. On an unclean shutdown, the file is not written, which
 /// prevents a malicious anchor from crashing the node and being
-/// reconnected on the next start [citation:5].
+/// reconnected on the next start.
 pub fn save_anchors(anchors: &[Anchor]) -> std::io::Result<()> {
     datadir::ensure_dirs()?;
     let path = anchors_path();
@@ -54,8 +54,7 @@ pub fn save_anchors(anchors: &[Anchor]) -> std::io::Result<()> {
 }
 
 /// Delete the anchors file. Reference implementations delete anchors.dat after
-/// loading to avoid reconnecting to anchors after an unclean shutdown
-/// [citation:16].
+/// loading to avoid reconnecting to anchors after an unclean shutdown.
 pub fn delete_anchors_file() {
     let _ = std::fs::remove_file(anchors_path());
 }

@@ -53,6 +53,7 @@ mod rule_era_test;
 mod security_hardening_test;
 mod sendtoaddress_test;
 mod snapshot_test;
+mod side_branch_roots_test;
 mod state_determinism_test;
 mod state_root_test;
 mod storage_audit_test;

@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use xepay::config::{Config, DEFAULT_RPC_MAX_CONNECTIONS, MAX_RPC_MAX_CONNECTIONS};
 use xepay::rpc::{
-    read_request_head, ConnectionSlot, HeadError, RequestHead, MAX_HTTP_HEAD, MAX_HTTP_HEADERS,
-    MAX_HTTP_LINE,
+    is_loopback_rpc_addr, read_request_head, ConnectionSlot, HeadError, RequestHead, MAX_HTTP_HEAD,
+    MAX_HTTP_HEADERS, MAX_HTTP_LINE,
 };
 
 fn parse(raw: &[u8]) -> Result<RequestHead, HeadError> {
@@ -240,4 +240,31 @@ fn rpcmaxconnections_has_a_safe_default_and_rejects_bad_values() {
 fn the_default_rpc_bind_address_stays_local() {
     let cfg = Config::new();
     assert!(cfg.rpc_addr.starts_with("127.0.0.1:"));
+}
+
+#[test]
+fn only_a_real_loopback_address_counts_as_local() {
+    for ok in [
+        "127.0.0.1:7554",
+        "127.0.0.2:7554",
+        "[::1]:7554",
+        "localhost:7554",
+        "LOCALHOST:7554",
+    ] {
+        assert!(is_loopback_rpc_addr(ok), "{} is local", ok);
+    }
+    for bad in [
+        "0.0.0.0:7554",
+        "10.0.0.5:7554",
+        "8.8.8.8:7554",
+        "localhost.example.com:7554",
+        "127.0.0.1.example.com:7554",
+        "127.0.0.1",
+        "localhost",
+        "localhost:",
+        "",
+        "[::]:7554",
+    ] {
+        assert!(!is_loopback_rpc_addr(bad), "{} is not local", bad);
+    }
 }

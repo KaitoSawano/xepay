@@ -28,7 +28,7 @@ mod file;
 
 pub use entry::WalletEntry;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Wallet {
     pub entries: Vec<WalletEntry>,
     pub created_at: u128,
@@ -55,8 +55,36 @@ impl Wallet {
     }
 }
 
+/// `Debug` never shows the passphrase (and the entries hide their secrets), so a `{:?}` cannot leak it.
+impl std::fmt::Debug for Wallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wallet")
+            .field("entries", &self.entries)
+            .field("created_at", &self.created_at)
+            .field("encrypted", &self.encrypted)
+            .field("salt", &self.salt)
+            .field("nonce", &self.nonce)
+            .field("cached_password", &self.cached_password.as_ref().map(|_| "<hidden>"))
+            .finish()
+    }
+}
+
 impl Default for Wallet {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Wallet;
+
+    #[test]
+    fn debug_output_hides_the_passphrase() {
+        let mut w = Wallet::new();
+        w.cached_password = Some("correct horse battery staple".to_string());
+        let text = format!("{:?}", w);
+        assert!(!text.contains("correct horse"));
+        assert!(text.contains("<hidden>"));
     }
 }
