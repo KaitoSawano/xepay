@@ -51,6 +51,15 @@ const MAX_HEADERS_PER_SECOND: u32 = 20;
 /// could make the single network loop copy and encode 100,000 blocks a second. A node that is
 /// catching up asks for a window of about a thousand blocks at a time and stays far below this.
 const MAX_BLOCKS_SERVED_PER_SECOND: u32 = 4_000;
+/// Most headers one peer may have sent to it per second in answer to `getheaders`. A full answer is
+/// 2,000 headers of several KB each, copied and encoded in the single network loop; 20 requests per
+/// second would be tens of MB per second of that work for one peer. Three full answers per second is far
+/// more than a node that catches up asks for.
+const MAX_HEADERS_SERVED_PER_SECOND: u32 = 6_000;
+/// Most addresses taken from the `addr` messages of one connection, for its whole life. The address
+/// book holds 1,024 entries; without a limit one peer could fill it with its own addresses in one
+/// message (the rest of the connection's addresses are ignored, not punished).
+const MAX_ADDRS_PER_CONNECTION: u32 = 1_000;
 /// Most items accepted in one `inv`, `getdata` or `notfound` message. An
 /// honest node announces one item per `inv` and asks for at most
 /// `MAX_BLOCKS_IN_TRANSIT_PER_PEER` blocks plus a few transactions. The wire
@@ -208,6 +217,11 @@ struct Connection {
     /// Blocks sent in answer to `getdata` in the current second (see `MAX_BLOCKS_SERVED_PER_SECOND`).
     blocks_served: u32,
     blocks_served_since: Instant,
+    /// Headers sent in answer to `getheaders` in the current second (see `MAX_HEADERS_SERVED_PER_SECOND`).
+    headers_served: u32,
+    headers_served_since: Instant,
+    /// Addresses taken from `addr` messages of this connection (see `MAX_ADDRS_PER_CONNECTION`).
+    addrs_accepted: u32,
     /// `getaddr` is answered once per connection (see the handler).
     addr_sent: bool,
     last_reset: Instant,
@@ -1146,6 +1160,9 @@ impl Network {
                         headers_count: 0,
                         blocks_served: 0,
                         blocks_served_since: Instant::now(),
+                        headers_served: 0,
+                        headers_served_since: Instant::now(),
+                        addrs_accepted: 0,
                         addr_sent: false,
                         last_reset: Instant::now(),
                         last_write_progress: Instant::now(),
@@ -1207,6 +1224,9 @@ impl Network {
                 headers_count: 0,
                 blocks_served: 0,
                 blocks_served_since: Instant::now(),
+                headers_served: 0,
+                headers_served_since: Instant::now(),
+                addrs_accepted: 0,
                 addr_sent: false,
                 last_reset: Instant::now(),
                 last_write_progress: Instant::now(),
@@ -1669,6 +1689,12 @@ impl Network {
             Message::Addr(addrs) => {
                 let mut count = 0;
                 for na in addrs {
+                    match self.connections.get_mut(&id) {
+                        Some(c) if c.addrs_accepted < MAX_ADDRS_PER_CONNECTION => {
+                            c.addrs_accepted += 1;
+                        }
+                        _ => break,
+                    }
                     let sa = na.to_socket();
                     if sa.port() != crate::blockchain::network::default_port() {
                         continue;
@@ -1885,9 +1911,27 @@ impl Network {
                     }
                 }
 
+                let over = match self.connections.get_mut(&id) {
+                    Some(c) => {
+                        if c.headers_served_since.elapsed().as_secs() >= 1 {
+                            c.headers_served = 0;
+                            c.headers_served_since = Instant::now();
+                        }
+                        c.headers_served >= MAX_HEADERS_SERVED_PER_SECOND
+                    }
+                    None => return,
+                };
+                if over {
+                    self.punish(id, 20, "getheaders budget exceeded").await;
+                    return;
+                }
+
                 let chain = self.chain.read().await;
                 let headers = build_headers_response(&chain, &loc);
                 drop(chain);
+                if let Some(c) = self.connections.get_mut(&id) {
+                    c.headers_served = c.headers_served.saturating_add(headers.len() as u32);
+                }
                 self.queue_message(id, &Message::Headers(headers));
             }
             Message::Headers(headers) => {
@@ -2689,8 +2733,8 @@ fn build_locator(chain: &Blockchain) -> BlockLocator {
 fn build_headers_response(chain: &Blockchain, loc: &BlockLocator) -> Vec<Block> {
     let mut start = 0u64;
     // SECURITY FIX: look at no more than 101 locator hashes (same limit as
-    // Bitcoin). Each lookup scans the whole chain, so 5000 locators from one
-    // peer used to burn a lot of CPU while the chain lock was held.
+    // Bitcoin). A message may carry 5,000 locator hashes; the lookups were once a
+    // scan of the whole chain each, and the limit keeps the time under the chain lock short.
     for h in loc.locator_hashes.iter().take(101) {
         if let Some(b) = chain.block_by_hash(h) {
             start = b.index.saturating_add(1);

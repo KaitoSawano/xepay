@@ -15,7 +15,7 @@ exclude = ["fuzz", "benches", "db", "crypto/src/ed25519-dalek", "crypto/src/curv
 
 [package]
 name = "xepay"
-version = "0.3.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.90"
 description = "XEPAY (XEPC) node, CLI, and miner with Ed25519 signatures and auto key-rotation"

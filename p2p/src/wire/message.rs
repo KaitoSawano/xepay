@@ -16,7 +16,7 @@ use std::fmt;
 
 // Hard fork to Ed25519 + key rotation: peers that speak version 1 are refused in the handshake.
 pub const PROTOCOL_VERSION: u32 = 2;
-pub const USER_AGENT: &str = "/xepay:0.3.1/";
+pub const USER_AGENT: &str = "/xepay:0.3.0/";
 
 pub const MAX_PAYLOAD_LEN: usize = 32 * 1024 * 1024;
 

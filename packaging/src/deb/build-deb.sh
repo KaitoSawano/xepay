@@ -8,7 +8,7 @@
 #   packaging/src/deb/build-deb.sh <version> <amd64|arm64> <path-to-xepay-linux-*.tar.gz> [output-dir]
 #
 # Example:
-#   packaging/src/deb/build-deb.sh 0.3.1 amd64 xepay-linux-x64.tar.gz dist/
+#   packaging/src/deb/build-deb.sh 0.3.0 amd64 xepay-linux-x64.tar.gz dist/
 #
 # It only repackages the binaries that the release workflow built; it does not compile anything.
 # The package creates a "xepay" system user and a data directory /var/lib/xepay, installs the

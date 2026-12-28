@@ -205,11 +205,15 @@ impl AddrBook {
             .retain(|_, e| now.duration_since(e.last_seen) <= max_age);
     }
 
+    /// Make room: the oldest entry goes, but an address we reached before (tried, no failure
+    /// since) goes last. Otherwise a peer that sends a thousand new addresses would replace the
+    /// whole book, good addresses included, and the node would only know the addresses of that
+    /// peer the next time it needs an outbound connection.
     fn evict_oldest(&mut self) {
         if let Some(oldest) = self
             .entries
             .iter()
-            .min_by_key(|(_, e)| e.last_seen)
+            .min_by_key(|(_, e)| (e.attempts > 0 && e.failures == 0, e.last_seen))
             .map(|(addr, _)| *addr)
         {
             self.entries.remove(&oldest);

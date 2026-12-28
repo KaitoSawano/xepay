@@ -363,3 +363,24 @@ fn a_frame_at_the_limit_is_still_read() {
         "block"
     );
 }
+
+#[test]
+fn new_addresses_do_not_push_out_an_address_that_was_reached() {
+    use xepay::p2p::addr_book::AddrBook;
+    let a = |n: u8| -> std::net::SocketAddr { format!("8.8.8.{}:7555", n).parse().unwrap() };
+    let mut book = AddrBook::new(3);
+    assert!(book.add(a(1)));
+    // 8.8.8.1 was tried and did not fail: it is the oldest, but it must stay
+    book.mark_tried(&a(1));
+    assert!(book.add(a(2)));
+    assert!(book.add(a(3)));
+    for n in 4..40 {
+        assert!(book.add(a(n)));
+    }
+    assert_eq!(book.len(), 3);
+    assert!(book.all_addrs().contains(&a(1)));
+    // an address that failed is no longer protected
+    book.mark_failed(&a(1));
+    assert!(book.add(a(100)));
+    assert!(!book.all_addrs().contains(&a(1)));
+}

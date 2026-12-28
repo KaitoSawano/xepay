@@ -17,7 +17,7 @@
 //!   Do not edit the number by hand.
 
 /// The software version. `scripts/src/bump-version.py` rewrites this line.
-pub const VERSION: &str = "0.3.1";
+pub const VERSION: &str = "0.3.0";
 
 /// The three numbers of `VERSION`. A number that cannot be read is 0 (the unit test below makes
 /// sure that does not happen for the real constant).

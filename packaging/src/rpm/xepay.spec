@@ -22,7 +22,7 @@
 %global __strip /bin/true
 
 Name:           xepay
-Version:        0.3.1
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        XEPAY CHAIN node, command line tool and miner
 License:        Apache-2.0
@@ -120,9 +120,6 @@ exit 0
 %dir %attr(0700,xepay,xepay) %{_localstatedir}/lib/xepay
 
 %changelog
-* Mon Dec 28 2026 Aldianokto <aldianokto@proton.me> - 0.3.1-1
-- Package release 0.3.1
-
 * Thu Dec 24 2026 Aldianokto <aldianokto@proton.me> - 0.3.0-1
 - Package release 0.3.0
 
