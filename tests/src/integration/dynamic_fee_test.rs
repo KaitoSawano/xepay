@@ -98,3 +98,26 @@ fn dynamic_fee_thresholds_are_correct() {
         }
     });
 }
+
+/// Many transactions expire together: they all go in one pass, the others stay, and the arrival
+/// times of the removed ones are forgotten.
+#[test]
+#[serial]
+fn expired_transactions_leave_together_and_the_rest_stays() {
+    with_temp_datadir(|| {
+        let mut chain = Blockchain::new();
+        fill_to(&mut chain, 50);
+        let now = (xepay::utils::now_millis() / 1000) as u64;
+        for i in 0..50 {
+            let stamp = if i % 5 == 0 { now } else { 1 };
+            chain.mempool_timestamps.insert(format!("tx{}", i), stamp);
+        }
+        chain.evict_expired_transactions();
+        assert_eq!(chain.mempool.len(), 10);
+        assert!(chain.mempool.iter().all(|t| {
+            let n: usize = t.txid[2..].parse().unwrap();
+            n % 5 == 0
+        }));
+        assert_eq!(chain.mempool_timestamps.len(), 10);
+    });
+}

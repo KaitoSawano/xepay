@@ -139,7 +139,8 @@ rule era (`max_note_len` can change by a rule era), which the framing does not k
 - At most 115 inbound connections, 8 full-relay and 2 block-relay-only outbound connections. A connection
   has 30 seconds to finish the handshake.
 - Maximum payload 32 MiB, 50,000 `inv` items and 1,000 `addr` items per message (the decoder limits), with per-peer rate limits
-  (50 transactions, 100 `inv` and 20 `headers` messages per second).
+  (50 transactions, 100 `inv` and 20 `headers` messages per second). All peers together may have 150
+  transactions a second checked; the rest are dropped without a punishment.
 - Before the handshake is complete only `version` and `verack` are read. `getaddr` is answered once per connection. Headers that are already known are not validated again.
 - The node acts on at most 1,000 items of one `inv`, `getdata` or `notfound` message; a larger message is punished. A connection may add at most 1,000 addresses from `addr` messages in its life, and when the address book (1,024 entries) is full an address that was reached before is the last to go. A connection is also answered with at most 6,000 headers per second to `getheaders` (three full answers; beyond that the peer is punished and not answered) and with at most 4,000 blocks per second to `getdata` (beyond that the peer is punished and gets no more blocks in that message); a node that catches up asks for about a thousand at a time. An honest node announces one item per `inv`. The remembered block and transaction hashes are bounded (100,000 and 200,000, oldest forgotten first).
 - The node serves all connections from one task, so the network code never waits on one peer:

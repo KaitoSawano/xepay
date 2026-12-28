@@ -1177,10 +1177,23 @@ impl Blockchain {
             }
         }
 
-        for txid in to_remove {
-            self.mempool.retain(|tx| tx.txid != txid);
-            self.mempool_timestamps.remove(&txid);
+        if to_remove.is_empty() {
+            return;
+        }
+        // One pass over the mempool. (A `retain` per expired entry was O(expired x mempool): 20,000
+        // transactions that were all sent in one burst expire together, and removing them one by one
+        // is 400 million comparisons under the chain write lock.)
+        let gone: std::collections::HashSet<&str> = to_remove.iter().map(|t| t.as_str()).collect();
+        self.mempool.retain(|tx| !gone.contains(tx.txid.as_str()));
+        const MAX_LOGGED: usize = 20;
+        for txid in to_remove.iter() {
+            self.mempool_timestamps.remove(txid);
+        }
+        for txid in to_remove.iter().take(MAX_LOGGED) {
             println!("[mempool] Evicted expired tx {}", txid);
+        }
+        if to_remove.len() > MAX_LOGGED {
+            println!("[mempool] ... and {} more expired", to_remove.len() - MAX_LOGGED);
         }
     }
 
@@ -1345,8 +1358,16 @@ impl Blockchain {
         // A sender's pending entries must be admitted in nonce order.
         pending.sort_by_key(|t| t.nonce);
         let mut candidates: Vec<Transaction> = Vec::new();
-        for block in abandoned {
+        // The mempool cannot hold more than MEMPOOL_MAX_TXS anyway, and every candidate is admitted
+        // with a signature check and several mempool scans under the chain write lock. A long
+        // reorganization abandons up to 1,000 blocks of 1,000 transactions; trying all of them
+        // would hold the lock for minutes. The first blocks are tried, the rest is
+        // not re-queued (a wallet can send them again).
+        'abandoned: for block in abandoned {
             for tx in &block.transactions {
+                if candidates.len() >= MEMPOOL_MAX_TXS {
+                    break 'abandoned;
+                }
                 if !validation::is_special_tx(tx) {
                     candidates.push(tx.clone());
                 }

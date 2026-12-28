@@ -44,6 +44,13 @@ const MAX_WRITE_BUFFER: usize = 16 * 1024 * 1024;
 /// How long a node without any peer waits before it asks the DNS seeds again.
 const SEED_REQUERY_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_TX_PER_SECOND: u32 = 50;
+/// Most transactions from ALL peers together that are checked per second. Each one takes the chain
+/// write lock and scans the mempool (up to 20,000 entries) several times before its signature is
+/// even looked at; the limit of 50 per connection allows 115 inbound peers 5,750 a second, which
+/// would keep the single network loop and the lock busy. The chain can mine about 67 transactions a
+/// second (1,000 per block, 15 s), so an honest node sees far fewer. A transaction over the budget
+/// is dropped without a punishment; its sender announces it again.
+const MAX_PEER_TX_PER_SECOND_TOTAL: u32 = 150;
 const MAX_INV_PER_SECOND: u32 = 100;
 const MAX_HEADERS_PER_SECOND: u32 = 20;
 /// Most blocks one peer may have sent to it per second in answer to `getdata`. One message may ask
@@ -341,6 +348,10 @@ pub struct Network {
     added_nodes: AddedNodeList,
     /// When the added nodes are checked next.
     next_added_at: Instant,
+    /// Start of the current one-second window of `MAX_PEER_TX_PER_SECOND_TOTAL` and the number of
+    /// peer transactions checked in it.
+    tx_window_start: Instant,
+    tx_window_count: u32,
 }
 
 impl Network {
@@ -408,6 +419,8 @@ impl Network {
             headers_full_at: None,
             added_nodes: addnode::new_list(),
             next_added_at: Instant::now() + Duration::from_secs(1),
+            tx_window_start: Instant::now(),
+            tx_window_count: 0,
         }
     }
 
@@ -1972,6 +1985,16 @@ impl Network {
                     self.punish(id, 50, "special transaction from peer").await;
                     return;
                 }
+
+                // One budget for all peers together (see `MAX_PEER_TX_PER_SECOND_TOTAL`).
+                if self.tx_window_start.elapsed().as_secs() >= RATE_LIMIT_WINDOW_SECS {
+                    self.tx_window_start = Instant::now();
+                    self.tx_window_count = 0;
+                }
+                if self.tx_window_count >= MAX_PEER_TX_PER_SECOND_TOTAL {
+                    return;
+                }
+                self.tx_window_count += 1;
 
                 let mut chain = self.chain.write().await;
                 // A transaction with a later nonce waits in the queue (see `chain/src/txpool.rs`)
