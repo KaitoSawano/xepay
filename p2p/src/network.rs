@@ -46,6 +46,11 @@ const SEED_REQUERY_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_TX_PER_SECOND: u32 = 50;
 const MAX_INV_PER_SECOND: u32 = 100;
 const MAX_HEADERS_PER_SECOND: u32 = 20;
+/// Most blocks one peer may have sent to it per second in answer to `getdata`. One message may ask
+/// for 1,000 blocks and 100 messages per second are allowed, so without this a peer that reads fast
+/// could make the single network loop copy and encode 100,000 blocks a second. A node that is
+/// catching up asks for a window of about a thousand blocks at a time and stays far below this.
+const MAX_BLOCKS_SERVED_PER_SECOND: u32 = 4_000;
 /// Most items accepted in one `inv`, `getdata` or `notfound` message. An
 /// honest node announces one item per `inv` and asks for at most
 /// `MAX_BLOCKS_IN_TRANSIT_PER_PEER` blocks plus a few transactions. The wire
@@ -200,6 +205,9 @@ struct Connection {
     tx_count: u32,
     inv_count: u32,
     headers_count: u32,
+    /// Blocks sent in answer to `getdata` in the current second (see `MAX_BLOCKS_SERVED_PER_SECOND`).
+    blocks_served: u32,
+    blocks_served_since: Instant,
     /// `getaddr` is answered once per connection (see the handler).
     addr_sent: bool,
     last_reset: Instant,
@@ -1136,6 +1144,8 @@ impl Network {
                         tx_count: 0,
                         inv_count: 0,
                         headers_count: 0,
+                        blocks_served: 0,
+                        blocks_served_since: Instant::now(),
                         addr_sent: false,
                         last_reset: Instant::now(),
                         last_write_progress: Instant::now(),
@@ -1195,6 +1205,8 @@ impl Network {
                 tx_count: 0,
                 inv_count: 0,
                 headers_count: 0,
+                blocks_served: 0,
+                blocks_served_since: Instant::now(),
                 addr_sent: false,
                 last_reset: Instant::now(),
                 last_write_progress: Instant::now(),
@@ -1795,6 +1807,23 @@ impl Network {
                     if !asked.insert(inv.hash.clone()) {
                         continue; // the same item twice in one request
                     }
+                    if inv.inv_type == InvType::Block {
+                        let over = match self.connections.get_mut(&id) {
+                            Some(c) => {
+                                if c.blocks_served_since.elapsed().as_secs() >= 1 {
+                                    c.blocks_served = 0;
+                                    c.blocks_served_since = Instant::now();
+                                }
+                                c.blocks_served >= MAX_BLOCKS_SERVED_PER_SECOND
+                            }
+                            None => return,
+                        };
+                        if over {
+                            drop(chain);
+                            self.punish(id, 20, "getdata block rate limit exceeded").await;
+                            return;
+                        }
+                    }
                     let reply = match inv.inv_type {
                         InvType::Block => chain
                             .block_by_hash(&inv.hash)
@@ -1807,6 +1836,9 @@ impl Network {
                         Some(msg) => {
                             if !self.queue_message(id, &msg) {
                                 return; // write buffer full, stop answering
+                            }
+                            if let (Message::Block(_), Some(c)) = (&msg, self.connections.get_mut(&id)) {
+                                c.blocks_served = c.blocks_served.saturating_add(1);
                             }
                         }
                         None => not_found.push(inv),
@@ -1989,24 +2021,38 @@ impl Network {
         // chain or header chain). If it does not, the peer is probably
         // announcing a tip we are missing (the headers-announcement protocol): ask it for the
         // headers from our locator instead of silently dropping it.
-        let parent: Option<Block> = {
+        let (parent, far_from_tip): (Option<Block>, bool) = {
             let first = &headers[0];
             let chain = self.chain.read().await;
             // The parent sits at the height just below the header (O(1), not
             // a scan of the chain).
-            first
+            let active = first
                 .index
                 .checked_sub(1)
                 .and_then(|h| chain.chain.get(h as usize))
                 .filter(|b| b.hash == first.previous_hash)
-                .cloned()
-                .or_else(|| {
+                .cloned();
+            match active {
+                // A header on a block of our own chain, far below the tip: checking its work
+                // needs the Xephash cache of the epoch of that height, which the node keeps for
+                // the current epoch only. Junk headers there would make it build a cache for each
+                // message. The same window as for blocks; not punished.
+                Some(p) => (
+                    Some(p),
+                    !crate::p2p::admission::index_in_window(first.index, chain.height()),
+                ),
+                None => (
                     self.header_tree
                         .get(&first.previous_hash)
                         .filter(|b| b.index.checked_add(1) == Some(first.index))
-                        .cloned()
-                })
+                        .cloned(),
+                    false,
+                ),
+            }
         };
+        if far_from_tip {
+            return;
+        }
         let mut prev = match parent {
             Some(p) => p,
             None => {

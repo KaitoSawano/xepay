@@ -4,7 +4,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: XepayProject.Xepay
-PackageVersion: 0.3.0
+PackageVersion: 0.3.1
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -18,7 +18,7 @@ NestedInstallerFiles:
   PortableCommandAlias: xepay-genesis
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/xepay-project/xepay/releases/download/v0.3.0/xepay-windows-x64.zip
+  InstallerUrl: https://github.com/xepay-project/xepay/releases/download/v0.3.1/xepay-windows-x64.zip
   InstallerSha256: "@SHA256_WINDOWS_X64@"
 ManifestType: installer
 ManifestVersion: 1.6.0

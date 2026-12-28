@@ -6,7 +6,7 @@
 # Fill in the SHA-256 placeholders of the Homebrew formula, the Scoop manifest and the winget
 # installer manifest from the .sha256 files that the release workflow publishes.
 #
-#   packaging/src/update-checksums.sh 0.3.0
+#   packaging/src/update-checksums.sh 0.3.1
 #
 # It also sets the version in these files. Run it after the GitHub release exists. It edits the
 # files in place; review the result with "git diff" before you publish anything.
@@ -15,7 +15,7 @@
 set -eu
 
 if [ "$#" -ne 1 ]; then
-    echo "usage: $0 <version>   (for example 0.3.0)" >&2
+    echo "usage: $0 <version>   (for example 0.3.1)" >&2
     exit 2
 fi
 

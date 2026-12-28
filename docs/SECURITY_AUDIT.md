@@ -217,3 +217,52 @@ Read and found safe: `AddrBook`, anchors, DNS seed code, `addnode` parsing and N
 - The cut-back of a failed record (#8) has no test: a full disk cannot be simulated portably.
 - `repair_index` chooses the heaviest branch in the files. If the whole index was lost, a branch that was refused earlier (and was marked invalid only in the index) is a candidate again; it needs more work than the real chain, so this is not practical to exploit.
 
+## Strict audit, round 3: consensus, money, reorganization, DoS (manual, no compilation)
+
+Focus: coins (overflow, underflow, inflation), reorganization, crashes and load attacks. Two read-only
+reviews were made by separate readers that were given the code but not the earlier conclusions: one of the
+reorganization machinery, one of the money and validation rules. Their findings were checked against the
+code before anything was changed. No consensus rule was changed.
+
+### Fixed
+
+| # | File | Problem | Impact | Fix |
+|---|------|---------|--------|-----|
+| 19 | `p2p/src/relay/sync.rs` `drain_orphans` | An orphan that joined a side branch was stored without comparing the chainwork of the branch with the active chain (only `process_block_inner` did) | Blocks of a heavier branch that arrived tip first and parents later did not make the node switch until one more block of that branch arrived; nodes with the same blocks could disagree on the best chain | After storing the block the same check as in Path 4 runs, and `reorganize` is called |
+| 20 | `p2p/src/relay/sync.rs` `reorganize` | A branch that was heavier but invalid on the state it would extend was forgotten after the failure | The same branch could be sent again and again; each time a journal write, a rollback, a validation and a restore under the chain write lock | The tip of a refused branch (`SwitchError::Rejected`) is remembered for 10 minutes (`rejected_tips`, 256 entries) and answered as a duplicate, without punishing |
+| 21 | `p2p/src/relay/sync.rs` `process_block_inner` Path 2 | The block window of `docs/P2P_NETWORK.md` (3,424 blocks) was applied to orphans only. A block whose parent is an old block of the active chain was verified and stored | Checking its work builds the Xephash cache of an old epoch (the node keeps the cache of the current epoch only): CPU for the attacker's price of a junk block; valid blocks at old, low difficulty fill the block store with forks that cannot win | A block outside the window is not verified, not stored and not punished (`BlockOutcome::Orphan`) |
+| 22 | `p2p/src/network.rs` `getdata` | Up to 1,000 blocks per message and 100 messages per second were answered; only the write buffer limited the work | A peer that reads fast made the single network loop copy and encode up to 100,000 blocks per second | A budget of 4,000 blocks per second per connection (`MAX_BLOCKS_SERVED_PER_SECOND`); beyond it the peer gets 20 points and no more blocks in that message |
+| 23 | `p2p/src/network.rs` `handle_headers` | A header on an old block of the active chain was checked (proof of work) whatever its height | Junk headers at old heights make the node build the Xephash cache of an old epoch per message (about 20 messages per second per connection; 50 points per bad header, then a new connection) | When the parent is a block of the active chain, the header must be inside the 3,424-block window of the tip; otherwise the message is dropped, not punished |
+
+### Read and found correct
+
+Money: `calculate_reward` and the halving boundaries (the sum stays under `MAX_SUPPLY`), E041, the conservation
+check in `connect_block` (the change in total money equals the subsidy exactly), validation against apply
+(maturity, self-send, overlay), uncle rewards, nonce and auth-hash rotation, the txid layout (no malleability),
+checked arithmetic in the mempool and the overlay. Reorganization: `switch_branch` (all or nothing, journal first),
+`rollback_inner`, `restore_chain`, `StateDB` commit and rollback, the undo records, `rule_block_chainwork`
+(`checked_add`), the checkpoint helpers. No path was found that applies or reverts money twice.
+
+### Open points (not changed)
+
+- `switch_branch`, `rollback_to_height` and the restore path clone the whole active chain (`chain.chain.clone()`) on every
+  reorganization, under the write lock. Correct, but O(chain) in time and memory for a one-block reorganization. Only the
+  blocks above the fork point are needed for the common case; the full copy is the safety net for the rebuild fallback.
+  A change in this code needs a compiler and the reorganization tests, so it is left for a later release.
+- `requeue_after_reorg` re-admits the transactions of abandoned blocks through the normal admission: a sender with more than 25
+  of them (`MAX_PENDING_TXS_PER_SENDER`), or a transaction under the current minimum fee, is dropped. They are valid but not
+  kept. `queued` and the list for the relay are refreshed only after the next connected block.
+- A reorganization deeper than `UNDO_RETENTION` (1,000 blocks) replays the chain from genesis under the write lock. Correct and slow;
+  `reorg_depth_ok` is `None` on all networks (`docs/REORG_DEPTH_LIMIT.md`).
+- Header fields (`mined_at`, `miner_pubkey`, `miner_signature`, `blockchain_size`, `genesis_output_script`) have no length limit in
+  consensus; a miner can pad a block up to the frame limit (32 MiB) at the price of the work. A limit is a soft fork.
+- The soft-fork state (`is_softfork_active`) is read from the live tip, not from the height of the block that is checked. The only
+  deployment is `NEVER_ACTIVE`; before one is ever enabled it must be made height-aware.
+- `Blockchain::apply_transaction` and `apply_and_execute_transaction` use the tip height for maturity (blocks use the block height).
+  No caller outside the tests; do not use them for new code.
+- E050 (a block too far ahead of the clock) uses the local clock, also when the chain is checked at start. A clock set far back
+  can make a node refuse its own newest blocks until the clock is right.
+- `pow.rs` and the Xephash engine were read: `nbits_to_target` cannot index out of range, a zero target is never met, `epoch_seed` is bounded by `MAX_EPOCH` (1,000,000), the engine keeps two epoch caches and builds a missing one outside its lock. A node that verifies headers or blocks of many different epochs would build a cache each time; #21 and #23 keep that to the current epoch. `asert.rs` is not active (`MAIN_ASERT` and `TEST_ASERT` are `None`) and was not read in depth.
+- Not compiled and not fuzzed by the auditor. Fixes 19 to 23 have no Rust test for the paths in `sync.rs` and `network.rs`
+  (they need a running chain or the async loop); `the_tip_of_a_refused_branch_is_remembered_and_the_memory_is_bounded` covers
+  the memory of #20.

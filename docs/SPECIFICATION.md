@@ -13,7 +13,7 @@ is right and this document has a bug.
 | Name / symbol | XEPAY CHAIN / XEPC (the code identifier `COIN_NAME` is `XEPAY`) |
 | Smallest unit | Aldian (ALD) |
 | Decimals | 8 (1 XEPC = 100,000,000 ALD) |
-| Software version | 0.3.0 (Rust 1.90+, edition 2021) |
+| Software version | 0.3.1 (Rust 1.90+, edition 2021) |
 | Consensus | Proof of Work, account-based ledger |
 | Hash function | SHA3-256 |
 | Signatures | Ed25519 (RFC 8032, strict verification): public key 32 bytes, signature 64 bytes, wallet secret = 32-byte master seed; auto key-rotation |

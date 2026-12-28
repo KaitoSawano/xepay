@@ -123,7 +123,7 @@ real block kept the real block out of the pool (the pool is keyed by hash).
 A block whose height is more than 3,424 blocks (a retarget window plus the download window) from the tip
 is not kept and not punished. Looking at its work would need the Xephash cache of a height the node never
 saw, and building an epoch cache takes far longer than checking one block, so a peer could spend a node's
-CPU with it. On the main network the window is less than one epoch (30,000 blocks), so at most two
+CPU with it. The window applies whether the parent of the block is known or not: a block whose parent is an old block of the active chain is not checked, not kept and not punished either, and a `headers` message that starts on such a block is dropped in the same way. On the main network the window is less than one epoch (30,000 blocks), so at most two
 caches are in use.
 
 These are node policies. They never change which blocks are valid: every block that leaves a pool is
@@ -141,7 +141,7 @@ rule era (`max_note_len` can change by a rule era), which the framing does not k
 - Maximum payload 32 MiB, 50,000 `inv` items and 1,000 `addr` items per message (the decoder limits), with per-peer rate limits
   (50 transactions, 100 `inv` and 20 `headers` messages per second).
 - Before the handshake is complete only `version` and `verack` are read. `getaddr` is answered once per connection. Headers that are already known are not validated again.
-- The node acts on at most 1,000 items of one `inv`, `getdata` or `notfound` message; a larger message is punished. An honest node announces one item per `inv`. The remembered block and transaction hashes are bounded (100,000 and 200,000, oldest forgotten first).
+- The node acts on at most 1,000 items of one `inv`, `getdata` or `notfound` message; a larger message is punished. A connection is also answered with at most 4,000 blocks per second to `getdata` (beyond that the peer is punished and gets no more blocks in that message); a node that catches up asks for about a thousand at a time. An honest node announces one item per `inv`. The remembered block and transaction hashes are bounded (100,000 and 200,000, oldest forgotten first).
 - The node serves all connections from one task, so the network code never waits on one peer:
   - Writes are non-blocking. Data for a peer is queued (at most 16 MiB per peer) and sent as far as the
     socket accepts it. A peer that makes no progress at all for 60 seconds while data is queued is

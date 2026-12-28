@@ -18,7 +18,9 @@ use xepay::p2p::admission::{
     block_bytes, cheap_checks, index_in_window, rule_nbits_within_limit, INDEX_WINDOW,
     MAX_FUTURE_BYTES, MAX_FUTURE_PER_PEER, MAX_ORPHANS_PER_PEER, MAX_ORPHAN_BYTES,
 };
-use xepay::p2p::sync::{rollback_to_height, BlockOutcome, SyncState, MAX_FUTURE_BLOCKS};
+use xepay::p2p::sync::{
+    rollback_to_height, BlockOutcome, SyncState, MAX_FUTURE_BLOCKS, MAX_REJECTED_TIPS,
+};
 use xepay::pow;
 use xepay::transaction::Transaction;
 
@@ -389,4 +391,23 @@ fn a_mined_block_passes_the_cheap_rules_and_a_changed_one_does_not() {
         let idle = with_nonce_search(b2, false);
         cheap_checks(&idle).expect_err("no work");
     });
+}
+
+#[test]
+fn the_tip_of_a_refused_branch_is_remembered_and_the_memory_is_bounded() {
+    let mut state = SyncState::new();
+    assert!(!state.is_rejected_tip("aa"));
+    state.remember_rejected_tip("aa");
+    assert!(state.is_rejected_tip("aa"));
+    assert!(!state.is_rejected_tip("bb"));
+    // the same tip twice takes one place
+    state.remember_rejected_tip("aa");
+    assert_eq!(state.rejected_tips.len(), 1);
+    // the list never grows past its limit, the oldest tips go first
+    for i in 0..(MAX_REJECTED_TIPS + 10) {
+        state.remember_rejected_tip(&format!("tip{}", i));
+    }
+    assert_eq!(state.rejected_tips.len(), MAX_REJECTED_TIPS);
+    assert!(!state.is_rejected_tip("aa"));
+    assert!(state.is_rejected_tip(&format!("tip{}", MAX_REJECTED_TIPS + 9)));
 }

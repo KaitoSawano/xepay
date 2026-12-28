@@ -133,6 +133,14 @@ pub const ORPHAN_MAX_AGE: Duration = Duration::from_secs(20 * 60);
 /// The pool is pruned in FIFO order when it exceeds this limit.
 pub const MAX_SIDE_CHAIN_BLOCKS: usize = 2000;
 
+/// How many tips of refused branches are remembered, and for how long (seconds). A branch that was
+/// heavier but not valid on the state it would extend costs a journal write, a rollback, a
+/// validation and a restore, all under the chain write lock; without a memory of it a peer could
+/// send the same branch again and again. Only the tip is remembered, and only for a short time, so
+/// a block that was refused because of a local fault does not stay refused.
+pub const MAX_REJECTED_TIPS: usize = 256;
+pub const REJECTED_TIP_TTL_SECS: u64 = 600;
+
 /// Tracks a single peer's in-flight block requests and stall state.
 #[derive(Debug)]
 pub struct PeerSyncState {
@@ -334,6 +342,9 @@ pub struct SyncState {
     /// Blocks that are ahead of the local clock and wait for it (oldest first).
     /// Bounded by `MAX_FUTURE_BLOCKS`.
     pub future_blocks: VecDeque<FutureBlock>,
+    /// Tips of branches that `switch_branch` refused (`SwitchError::Rejected`), oldest first.
+    /// Bounded by `MAX_REJECTED_TIPS`, each entry lives `REJECTED_TIP_TTL_SECS`.
+    pub rejected_tips: VecDeque<(String, Instant)>,
 }
 
 impl Default for SyncState {
@@ -358,6 +369,37 @@ impl SyncState {
             side_chain_order: VecDeque::new(),
             side_chain_sizes: HashMap::new(),
             future_blocks: VecDeque::new(),
+            rejected_tips: VecDeque::new(),
+        }
+    }
+
+    /// Remember the tip of a branch that was refused.
+    pub fn remember_rejected_tip(&mut self, hash: &str) {
+        self.forget_old_rejected_tips();
+        if self.rejected_tips.iter().any(|(h, _)| h == hash) {
+            return;
+        }
+        while self.rejected_tips.len() >= MAX_REJECTED_TIPS {
+            self.rejected_tips.pop_front();
+        }
+        self.rejected_tips.push_back((hash.to_string(), Instant::now()));
+    }
+
+    /// Was this block the tip of a branch that was refused a short time ago?
+    pub fn is_rejected_tip(&self, hash: &str) -> bool {
+        self.rejected_tips.iter().any(|(h, at)| {
+            h == hash && at.elapsed() < Duration::from_secs(REJECTED_TIP_TTL_SECS)
+        })
+    }
+
+    fn forget_old_rejected_tips(&mut self) {
+        let ttl = Duration::from_secs(REJECTED_TIP_TTL_SECS);
+        while let Some((_, at)) = self.rejected_tips.front() {
+            if at.elapsed() >= ttl {
+                self.rejected_tips.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
@@ -848,6 +890,11 @@ impl SyncState {
         {
             return Ok(BlockOutcome::Duplicate);
         }
+        // The tip of a branch that was just refused: nothing new to learn, and checking it
+        // again would repeat the whole switch (see `MAX_REJECTED_TIPS`). Not punished.
+        if sync_state.is_rejected_tip(&block.hash) {
+            return Ok(BlockOutcome::Duplicate);
+        }
 
         // A block that is only a little ahead of the local clock is not a
         // forgery: wait for the clock instead of rejecting it (and punishing the
@@ -944,6 +991,14 @@ impl SyncState {
                 return Ok(BlockOutcome::Orphan);
             }
         };
+
+        // The window of `docs/P2P_NETWORK.md` holds for a block whose parent is known too: a block
+        // far from the tip is neither verified, nor stored, nor punished. Checking its work needs the
+        // Xephash cache of the epoch of its height, which the node does not keep for old heights
+        // (a new cache per block is CPU an attacker can spend), and a fork that deep cannot win.
+        if !admission::index_in_window(block.index, prev.index) {
+            return Ok(BlockOutcome::Orphan);
+        }
 
         // Validate the block against its parent. The per-transaction
         // state checks (nonce and mature balance) are intentionally not
@@ -1824,7 +1879,22 @@ fn drain_orphans(chain: &mut Blockchain, sync_state: &mut SyncState) {
                     persistence_fault(chain, "a side-branch orphan block", &e);
                     return;
                 }
+                let branch_chainwork = orphan.block.chainwork;
                 sync_state.add_side_chain_block(&hash, orphan.block);
+                // A branch whose blocks came in a different order (the tip first, the parents
+                // later) becomes heavier here, not in `process_block_inner`: the same check as
+                // Path 4. Without it the node stays on the lighter chain until one more block of
+                // that branch arrives, and two nodes with the same blocks disagree on the best chain.
+                if branch_chainwork > chain.total_chainwork() {
+                    if let Err(e) = reorganize(chain, sync_state) {
+                        if chain.fault().is_some() {
+                            return; // fatal: the caller stops the node
+                        }
+                        if debug {
+                            eprintln!("[p2p] reorganization after orphan {} failed: {}", hash, e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1936,7 +2006,15 @@ fn reorganize(chain: &mut Blockchain, sync_state: &mut SyncState) -> Result<(), 
     // reorganization is not attempted again on every subsequent block.
     match switch_branch(chain, ancestor_block.index, &new_branch) {
         Ok(()) => {}
-        Err(SwitchError::Rejected(m)) | Err(SwitchError::Failed(m)) => {
+        Err(SwitchError::Rejected(m)) => {
+            if let Some(t) = new_branch.last() {
+                sync_state.remember_rejected_tip(&t.hash);
+            }
+            sync_state.side_chain_pool.clear();
+            sync_state.side_chain_order.clear();
+            return Err(m);
+        }
+        Err(SwitchError::Failed(m)) => {
             sync_state.side_chain_pool.clear();
             sync_state.side_chain_order.clear();
             return Err(m);

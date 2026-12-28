@@ -13,7 +13,7 @@
 class Xepay < Formula
   desc "XEPAY CHAIN (XEPC) node, command line tool and miner"
   homepage "https://github.com/xepay-project/xepay"
-  version "0.3.0"
+  version "0.3.1"
   license "Apache-2.0"
 
   on_macos do
