@@ -1930,40 +1930,52 @@ fn record_block_outcome(result: &Result<BlockOutcome, String>) {
 /// every subsequent block, and an error is returned. The caller maps
 /// that error to a state mismatch, which does not disconnect the peer.
 fn reorganize(chain: &mut Blockchain, sync_state: &mut SyncState) -> Result<(), String> {
-    // Pick the side branch tip with the highest chainwork.
-    let mut best: Option<Block> = None;
-    for block in sync_state.side_chain_pool.values() {
-        match &best {
-            Some(b) if b.chainwork >= block.chainwork => {}
-            _ => best = Some(block.clone()),
-        }
+    // Try the side blocks from the heaviest down and take the first one whose branch leads back to
+    // the active chain. A heavier block whose parents have left the pool (the pool is bounded)
+    // must not hide a complete branch that is lighter but still heavier than the active chain.
+    const MAX_TIPS_TRIED: usize = 16;
+    let mut by_work: Vec<(u128, String)> = sync_state
+        .side_chain_pool
+        .iter()
+        .map(|(hash, block)| (block.chainwork, hash.clone()))
+        .collect();
+    // Only a branch with more work than the active chain may replace it. (A connected branch that
+    // is lighter must never be picked just because a heavier one has a gap.)
+    let active_work = chain.total_chainwork();
+    by_work.retain(|(work, _)| *work > active_work);
+    by_work.sort_by(|a, b| b.0.cmp(&a.0));
+    if by_work.is_empty() {
+        return Ok(());
     }
-    let tip = match best {
-        Some(t) => t,
-        None => return Ok(()),
-    };
 
-    // Walk back from the tip to the first block whose parent is on the
-    // active chain.
+    // Each branch is collected tip-to-ancestor.
     let mut new_branch: Vec<Block> = Vec::new();
-    let mut cursor = Some(tip);
     let mut ancestor_hash: Option<String> = None;
-
-    while let Some(current) = cursor {
-        if chain.has_block_hash(&current.hash) {
-            ancestor_hash = Some(current.hash);
+    for (_, tip_hash) in by_work.iter().take(MAX_TIPS_TRIED) {
+        let mut branch: Vec<Block> = Vec::new();
+        let mut cursor = sync_state.side_chain_pool.get(tip_hash).cloned();
+        let mut found: Option<String> = None;
+        while let Some(current) = cursor {
+            if chain.has_block_hash(&current.hash) {
+                found = Some(current.hash);
+                break;
+            }
+            if chain.has_block_hash(&current.previous_hash) {
+                found = Some(current.previous_hash.clone());
+                branch.push(current);
+                break;
+            }
+            branch.push(current.clone());
+            cursor = sync_state
+                .side_chain_pool
+                .get(&current.previous_hash)
+                .cloned();
+        }
+        if found.is_some() {
+            ancestor_hash = found;
+            new_branch = branch;
             break;
         }
-        if chain.has_block_hash(&current.previous_hash) {
-            ancestor_hash = Some(current.previous_hash.clone());
-            new_branch.push(current);
-            break;
-        }
-        new_branch.push(current.clone());
-        cursor = sync_state
-            .side_chain_pool
-            .get(&current.previous_hash)
-            .cloned();
     }
 
     let ancestor_hash = match ancestor_hash {

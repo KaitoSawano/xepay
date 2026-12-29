@@ -147,6 +147,9 @@ rule era (`max_note_len` can change by a rule era), which the framing does not k
   - Writes are non-blocking. Data for a peer is queued (at most 16 MiB per peer) and sent as far as the
     socket accepts it. A peer that makes no progress at all for 60 seconds while data is queued is
     disconnected, so a peer that connects and never reads cannot freeze the node.
+  - An outbound connection attempt waits at most 3 seconds for the TCP connection. An address that never
+    answers (a filtered port, or an address another peer put into the address book) therefore cannot
+    stop the node for the two minutes the operating system would wait.
   - An idle connection is polled for 2 ms per pass, so a pass over all connections stays short even
     when many of them are silent.
 - A reorganization is written to a journal (`chainstate/reorg.journal`) before the chain is changed. After a

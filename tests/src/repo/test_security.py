@@ -410,5 +410,13 @@ class SourceGuardTests(unittest.TestCase):
                              ": run cargo update -p bincode --precise 1.3.3")
 
 
+    def test_an_outbound_connection_attempt_has_a_time_limit(self):
+        # The attempt runs in the single network loop: a TcpStream::connect without a time limit
+        # stopped the node for about two minutes on an address that never answers.
+        source = read("p2p/src/network.rs")
+        self.assertEqual(source.count("TcpStream::connect("), 1)
+        self.assertIn("tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))", source)
+
+
 if __name__ == "__main__":
     unittest.main()

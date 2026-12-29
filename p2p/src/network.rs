@@ -67,6 +67,11 @@ const MAX_HEADERS_SERVED_PER_SECOND: u32 = 6_000;
 /// book holds 1,024 entries; without a limit one peer could fill it with its own addresses in one
 /// message (the rest of the connection's addresses are ignored, not punished).
 const MAX_ADDRS_PER_CONNECTION: u32 = 1_000;
+/// Longest wait for an outbound TCP connection to be established. The connection attempt runs in
+/// the single network loop: without a limit an address that never answers (a filtered port, or
+/// an address an attacker put into the address book with an `addr` message) stops the whole loop,
+/// blocks and peers included, for the time the operating system waits (about two minutes on Linux).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Most items accepted in one `inv`, `getdata` or `notfound` message. An
 /// honest node announces one item per `inv` and asks for at most
 /// `MAX_BLOCKS_IN_TRANSIT_PER_PEER` blocks plus a few transactions. The wire
@@ -1151,7 +1156,15 @@ impl Network {
         }
 
         self.addr_book.mark_tried(&addr);
-        match TcpStream::connect(addr).await {
+        let connected = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+        {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection attempt timed out",
+            )),
+        };
+        match connected {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 let id = match self.peer_manager.add_peer(addr, conn_type, mapped_as) {

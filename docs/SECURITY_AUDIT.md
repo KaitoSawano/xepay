@@ -238,6 +238,8 @@ code before anything was changed. No consensus rule was changed.
 | 26 | `p2p/src/network.rs` `Message::Tx` | Limit of 50 transactions a second per connection only | 115 inbound peers send 5,750 a second; each takes the chain write lock and scans the mempool before the signature check, so blocks and RPC wait | One budget of 150 per second for all peers (`MAX_PEER_TX_PER_SECOND_TOTAL`); the rest is dropped, not punished |
 | 27 | `chain/src/blockchain.rs` `evict_expired_transactions` | One `retain` over the mempool per expired transaction | 20,000 transactions sent in one burst expire together: 400 million comparisons under the write lock | One pass; log lines bounded; test `expired_transactions_leave_together_and_the_rest_stays` |
 | 28 | `chain/src/blockchain.rs` `requeue_after_reorg` | Every transaction of every abandoned block was admitted again | A reorganization of 1,000 blocks gives up to 1,000,000 admissions, each with signature check and scans, under the write lock | At most `MEMPOOL_MAX_TXS` transactions of the abandoned blocks are tried |
+| 29 | `p2p/src/network.rs` `attempt_connect` | `TcpStream::connect(addr).await` with no time limit, called from the single network loop for outbound, block-relay, feeler and anchor connections | An address that never answers (filtered port, or planted in the address book by an `addr` message) stops the loop for about 127 s per attempt: no blocks, no peers; repeated every 2 s while an outbound slot is free | `CONNECT_TIMEOUT` of 3 s around the connect; source test `test_an_outbound_connection_attempt_has_a_time_limit` |
+| 30 | `p2p/src/relay/sync.rs` `reorganize` | Only the heaviest block of the side pool was tried | If its parents were evicted from the bounded pool the branch had a gap: "no common ancestor", and a complete heavier-than-active branch was never adopted | Side blocks are tried from the heaviest down (16 at most); the first that reaches the active chain wins; blocks with no more work than the active chain are skipped |
 
 ### Read and found correct
 
@@ -268,6 +270,6 @@ checked arithmetic in the mempool and the overlay. Reorganization: `switch_branc
 - E050 (a block too far ahead of the clock) uses the local clock, also when the chain is checked at start. A clock set far back
   can make a node refuse its own newest blocks until the clock is right.
 - `pow.rs` and the Xephash engine were read: `nbits_to_target` cannot index out of range, a zero target is never met, `epoch_seed` is bounded by `MAX_EPOCH` (1,000,000), the engine keeps two epoch caches and builds a missing one outside its lock. A node that verifies headers or blocks of many different epochs would build a cache each time; #21 and #23 keep that to the current epoch. `asert.rs` is not active (`MAIN_ASERT` and `TEST_ASERT` are `None`) and was not read in depth.
-- Not compiled and not fuzzed by the auditor. Fixes 19 to 24, 26 and 28 have no Rust test (25 and 27 have one) for the paths in `sync.rs` and `network.rs`
+- Not compiled and not fuzzed by the auditor. Fixes 19 to 24, 26, 28, 29 and 30 have no Rust test (25 and 27 have one; 29 has a source test in Python) for the paths in `sync.rs` and `network.rs`
   (they need a running chain or the async loop); `the_tip_of_a_refused_branch_is_remembered_and_the_memory_is_bounded` covers
   the memory of #20.
