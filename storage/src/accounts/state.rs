@@ -745,7 +745,11 @@ impl StateDB {
                     .fold(0u64, |acc, x| acc.saturating_add(x));
                 acc.balance.saturating_add(immature)
             }
-            _ => 0,
+            Ok(None) => 0,
+            Err(e) => {
+                self.note_fault("account", &e);
+                0
+            }
         }
     }
 
@@ -766,7 +770,13 @@ impl StateDB {
                 }
                 mature
             }
-            _ => 0,
+            Ok(None) => 0,
+            // A failed read is not "no balance": it makes the state untrusted (see `note_fault`),
+            // so a valid block is not refused for a read error without any trace.
+            Err(e) => {
+                self.note_fault("account", &e);
+                0
+            }
         }
     }
 
@@ -791,14 +801,22 @@ impl StateDB {
                     // build and wraps (reports too little) in a release build.
                     .fold(0u64, |acc, x| acc.saturating_add(x))
             }
-            _ => 0,
+            Ok(None) => 0,
+            Err(e) => {
+                self.note_fault("account", &e);
+                0
+            }
         }
     }
 
     pub fn nonce_of(&self, address: &str) -> u64 {
         match self.get_account(address) {
             Ok(Some(acc)) => acc.nonce,
-            _ => 0,
+            Ok(None) => 0,
+            Err(e) => {
+                self.note_fault("account", &e);
+                0
+            }
         }
     }
 

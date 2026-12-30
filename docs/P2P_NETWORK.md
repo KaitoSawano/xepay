@@ -150,6 +150,12 @@ rule era (`max_note_len` can change by a rule era), which the framing does not k
   - An outbound connection attempt waits at most 3 seconds for the TCP connection. An address that never
     answers (a filtered port, or an address another peer put into the address book) therefore cannot
     stop the node for the two minutes the operating system would wait.
+  - All peers together may cause at most 200 passes over the mempool a second (`inv` or `getdata` that
+    names a transaction); over that, an `inv` is treated as "not in the mempool" and a `getdata` for a
+    transaction is answered with `notfound`.
+  - The handshake must finish within 30 seconds of the connection (not of the last byte), and a `ping`
+    that is not answered within 60 seconds closes the connection. A message that cannot be queued
+    because the write buffer is full closes it too.
   - An idle connection is polled for 2 ms per pass, so a pass over all connections stays short even
     when many of them are silent.
 - A reorganization is written to a journal (`chainstate/reorg.journal`) before the chain is changed. After a

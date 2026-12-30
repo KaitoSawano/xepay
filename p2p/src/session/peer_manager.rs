@@ -185,7 +185,7 @@ impl PeerManager {
         for (id, peer) in self.peers.iter_mut() {
             match peer.state {
                 PeerState::Handshaking => {
-                    if now.duration_since(peer.last_recv) > self.handshake_timeout {
+                    if now.duration_since(peer.connected_at) > self.handshake_timeout {
                         to_remove.push((*id, "handshake timeout".to_string()));
                     }
                 }
@@ -200,6 +200,8 @@ impl PeerManager {
                         to_ping.push((*id, nonce));
                     }
                 }
+                // A peer set to `Banned` must not stay in the table (and keep its socket).
+                PeerState::Banned => to_remove.push((*id, "banned".to_string())),
                 _ => {}
             }
         }

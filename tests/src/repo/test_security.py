@@ -418,5 +418,34 @@ class SourceGuardTests(unittest.TestCase):
         self.assertIn("tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))", source)
 
 
+    def test_sending_picks_the_nonce_under_the_same_write_lock_that_adds_the_transaction(self):
+        # RPC calls run in parallel. A nonce chosen under one lock and a mempool insert under
+        # another gave two simultaneous sends from one address the same nonce.
+        source = read("rpc/src/handlers/transactions.rs")
+        self.assertEqual(source.count("next_nonce_for("), 2)
+        for method in ("m_sendtoaddress", "m_sendmessage"):
+            body = source[source.index("fn " + method):]
+            body = body[:body.index("add_transaction_checked(")]
+            lock = body.index("blocking_write()")
+            self.assertLess(lock, body.index("next_nonce_for("), method)
+            self.assertNotIn("blocking_read()", body[lock:], method)
+
+
+    def test_a_peer_cannot_be_banned_in_place_or_survive_a_full_write_buffer(self):
+        network = read("p2p/src/network.rs")
+        self.assertNotIn(".add_misbehavior(", network)
+        self.assertIn("close_requested = true", network)
+        manager = read("p2p/src/session/peer_manager.rs")
+        self.assertIn("PeerState::Banned =>", manager)
+        self.assertIn("peer.connected_at", manager)
+        peer = read("p2p/src/session/peer.rs")
+        self.assertIn("if self.pending_ping.is_some()", peer)
+
+    def test_mempool_passes_of_inv_and_getdata_have_a_budget(self):
+        network = read("p2p/src/network.rs")
+        self.assertEqual(network.count("self.take_mempool_scan()"), 2)
+        self.assertIn("MAX_MEMPOOL_SCANS_PER_SECOND", network)
+
+
 if __name__ == "__main__":
     unittest.main()

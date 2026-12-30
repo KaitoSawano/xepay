@@ -39,6 +39,9 @@ pub struct Peer {
     pub protocol_version: u32,
     pub user_agent: String,
     pub start_height: u64,
+    /// When the connection was made. The handshake time limit counts from here: counting from
+    /// `last_recv` let a peer that sends one byte every few seconds stay in the handshake for good.
+    pub connected_at: Instant,
     pub last_recv: Instant,
     pub last_send: Instant,
     pub last_ping: Option<Instant>,
@@ -78,6 +81,7 @@ impl Peer {
             protocol_version: 0,
             user_agent: String::new(),
             start_height: 0,
+            connected_at: now,
             last_recv: now,
             last_send: now,
             last_ping: None,
@@ -112,6 +116,11 @@ impl Peer {
     }
 
     pub fn should_ping(&self, interval: Duration) -> bool {
+        // A ping that has not been answered yet is not sent again: a new one would restart
+        // `last_ping`, and `is_ping_timed_out` (60 s) could never fire against a 30 s interval.
+        if self.pending_ping.is_some() {
+            return false;
+        }
         match self.last_ping {
             Some(t) => t.elapsed() > interval,
             None => true,

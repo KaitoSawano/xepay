@@ -356,26 +356,26 @@ impl RpcHandler {
             return RpcResponse::err("sender and recipient addresses are identical");
         }
 
-        let nonce = {
-            let chain = self.state.chain.blocking_read();
-            chain.next_nonce_for(&entry.address)
-        };
+        // The nonce is chosen, the transaction is signed and it is put into the mempool under ONE
+        // write lock. RPC calls run in parallel: with a separate lock for each step two calls from
+        // the same address got the same nonce, and the second one was refused (or, with a fee 10%
+        // higher, silently replaced the first, whose txid had already been reported as accepted).
+        let mut chain = self.state.chain.blocking_write();
+        let nonce = chain.next_nonce_for(&entry.address);
 
         let mut tx = Transaction::new(&entry.address, &to, amount_ald, fee, nonce);
         // With key rotation the registry is never active, so this is always
         // true: every transaction carries its own 32 byte public key.
         let include_key = {
-            let c = self.state.chain.blocking_read();
-            let next_h = c.height().saturating_add(1);
+            let next_h = chain.height().saturating_add(1);
             !(crate::consensus::rules::pubkey_registry_active(next_h)
-                && c.state.get_pubkey(&entry.address).is_some())
+                && chain.state.get_pubkey(&entry.address).is_some())
         };
         if let Err(e) = tx.sign_opt(&entry.secret, include_key) {
             return RpcResponse::err(&format!("failed to sign: {}", e));
         }
         let txid = tx.txid.clone();
 
-        let mut chain = self.state.chain.blocking_write();
         if let Err(reason) = chain.add_transaction_checked(tx.clone()) {
             return RpcResponse::err(&format!("transaction rejected by mempool: {}", reason));
             // say why it was refused
@@ -495,10 +495,9 @@ impl RpcHandler {
             }
         };
 
-        let nonce = {
-            let chain = self.state.chain.blocking_read();
-            chain.next_nonce_for(&entry.address)
-        };
+        // One write lock for the nonce, the signature and the mempool (see `m_sendtoaddress`).
+        let mut chain = self.state.chain.blocking_write();
+        let nonce = chain.next_nonce_for(&entry.address);
 
         let mut tx = match Transaction::new_message(&entry.address, fee, nonce, &message) {
             Ok(tx) => tx,
@@ -508,17 +507,15 @@ impl RpcHandler {
         // With key rotation the registry is never active, so this is always
         // true: every transaction carries its own 32 byte public key.
         let include_key = {
-            let c = self.state.chain.blocking_read();
-            let next_h = c.height().saturating_add(1);
+            let next_h = chain.height().saturating_add(1);
             !(crate::consensus::rules::pubkey_registry_active(next_h)
-                && c.state.get_pubkey(&entry.address).is_some())
+                && chain.state.get_pubkey(&entry.address).is_some())
         };
         if let Err(e) = tx.sign_opt(&entry.secret, include_key) {
             return RpcResponse::err(&format!("failed to sign: {}", e));
         }
         let txid = tx.txid.clone();
 
-        let mut chain = self.state.chain.blocking_write();
         if let Err(reason) = chain.add_transaction_checked(tx.clone()) {
             return RpcResponse::err(&format!("transaction rejected by mempool: {}", reason));
             // say why it was refused

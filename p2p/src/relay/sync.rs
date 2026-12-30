@@ -139,6 +139,8 @@ pub const MAX_SIDE_CHAIN_BLOCKS: usize = 2000;
 /// send the same branch again and again. Only the tip is remembered, and only for a short time, so
 /// a block that was refused because of a local fault does not stay refused.
 pub const MAX_REJECTED_TIPS: usize = 256;
+/// Most hashes kept in `blocks_received` (blocks that arrived but are not connected yet).
+const MAX_BLOCKS_RECEIVED: usize = 20_000;
 pub const REJECTED_TIP_TTL_SECS: u64 = 600;
 
 /// Tracks a single peer's in-flight block requests and stall state.
@@ -530,6 +532,11 @@ impl SyncState {
             peer_state.received(hash, height);
         }
         self.blocks_requested.remove(hash);
+        // Bounded: a hash that is never connected (the block was not kept) would stay for good.
+        // Forgetting the set is harmless, the header sync downloads such a block again.
+        if self.blocks_received.len() >= MAX_BLOCKS_RECEIVED {
+            self.blocks_received.clear();
+        }
         self.blocks_received.insert(hash.to_string());
     }
 

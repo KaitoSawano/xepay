@@ -51,6 +51,12 @@ const MAX_TX_PER_SECOND: u32 = 50;
 /// second (1,000 per block, 15 s), so an honest node sees far fewer. A transaction over the budget
 /// is dropped without a punishment; its sender announces it again.
 const MAX_PEER_TX_PER_SECOND_TOTAL: u32 = 150;
+/// Most mempool passes per second for all peers together. An `inv` or `getdata` message that
+/// mentions a transaction reads the whole mempool (up to 20,000 entries) once; 100 messages a
+/// second from each of 115 peers, with made-up transaction ids, would keep the single network loop
+/// busy. Over the budget an `inv` is treated as "not in the mempool" (the transaction is asked for
+/// and a duplicate is refused cheaply) and a `getdata` for a transaction is answered with `notfound`.
+const MAX_MEMPOOL_SCANS_PER_SECOND: u32 = 200;
 const MAX_INV_PER_SECOND: u32 = 100;
 const MAX_HEADERS_PER_SECOND: u32 = 20;
 /// Most blocks one peer may have sent to it per second in answer to `getdata`. One message may ask
@@ -240,6 +246,10 @@ struct Connection {
     /// Last time the queued data shrank (or the queue was empty). A peer that never reads
     /// is dropped when this is older than `WRITE_STALL_TIMEOUT`.
     last_write_progress: Instant,
+    /// Set when a message could not be queued (write buffer limit or transport error): the
+    /// connection is closed in the next pass. The buffers are NOT cleared, because a frame that
+    /// was already partly sent would leave the stream out of step.
+    close_requested: bool,
     /// State of the upgrade to the encrypted transport (`p2p/src/session/upgrade.rs`).
     enc: EncState,
     /// Set when the receive side just switched to encryption: bytes that were waiting in
@@ -357,6 +367,9 @@ pub struct Network {
     /// peer transactions checked in it.
     tx_window_start: Instant,
     tx_window_count: u32,
+    /// Same for `MAX_MEMPOOL_SCANS_PER_SECOND`.
+    scan_window_start: Instant,
+    scan_window_count: u32,
 }
 
 impl Network {
@@ -426,6 +439,8 @@ impl Network {
             next_added_at: Instant::now() + Duration::from_secs(1),
             tx_window_start: Instant::now(),
             tx_window_count: 0,
+            scan_window_start: Instant::now(),
+            scan_window_count: 0,
         }
     }
 
@@ -1192,6 +1207,7 @@ impl Network {
                         addr_sent: false,
                         last_reset: Instant::now(),
                         last_write_progress: Instant::now(),
+                        close_requested: false,
                         enc: EncState::new(true),
                         redrain: false,
                     },
@@ -1256,6 +1272,7 @@ impl Network {
                 addr_sent: false,
                 last_reset: Instant::now(),
                 last_write_progress: Instant::now(),
+                close_requested: false,
                 enc: EncState::new(false),
                 redrain: false,
             },
@@ -1290,6 +1307,20 @@ impl Network {
         self.queue_message(id, &msg);
     }
 
+    /// True when one more pass over the mempool may be made in this second (see
+    /// `MAX_MEMPOOL_SCANS_PER_SECOND`).
+    fn take_mempool_scan(&mut self) -> bool {
+        if self.scan_window_start.elapsed().as_secs() >= RATE_LIMIT_WINDOW_SECS {
+            self.scan_window_start = Instant::now();
+            self.scan_window_count = 0;
+        }
+        if self.scan_window_count >= MAX_MEMPOOL_SCANS_PER_SECOND {
+            return false;
+        }
+        self.scan_window_count += 1;
+        true
+    }
+
     fn queue_message(&mut self, id: u64, msg: &Message) -> bool {
         let payload = msg.serialize();
         let cmd = msg.command();
@@ -1299,8 +1330,7 @@ impl Network {
                     "[p2p] cannot queue '{}' for peer {} (buffer limit or transport error), dropping connection",
                     cmd, id
                 );
-                conn.write_buf.clear();
-                conn.read_buf.clear();
+                conn.close_requested = true;
                 return false;
             }
             return true;
@@ -1316,6 +1346,15 @@ impl Network {
     }
 
     async fn process_one(&mut self, id: u64) {
+        if self
+            .connections
+            .get(&id)
+            .map(|c| c.close_requested)
+            .unwrap_or(false)
+        {
+            self.disconnect(id, "output buffer limit").await;
+            return;
+        }
         let (read_result, has_write) = {
             let conn = match self.connections.get_mut(&id) {
                 Some(c) => c,
@@ -1690,10 +1729,16 @@ impl Network {
                 self.queue_message(id, &Message::Pong(nonce));
             }
             Message::Pong(nonce) => {
-                if let Some(peer) = self.peer_manager.get_mut(id) {
-                    if !peer.mark_pong_received(nonce) {
-                        peer.add_misbehavior(1);
-                    }
+                let expected = match self.peer_manager.get_mut(id) {
+                    Some(peer) => peer.mark_pong_received(nonce),
+                    None => true,
+                };
+                if !expected {
+                    // A pong we did not ask for. (It used to add one point to the peer's own
+                    // counter; at 100 points the peer was set to `Banned` in place, but nothing
+                    // closed the connection, so it stayed for good outside every limit.)
+                    self.punish(id, 10, "pong that was not asked for").await;
+                    return;
                 }
             }
             Message::GetAddr => {
@@ -1770,13 +1815,14 @@ impl Network {
                     return;
                 }
 
+                let may_scan = new_items
+                    .iter()
+                    .any(|i| i.inv_type == InvType::Transaction)
+                    && self.take_mempool_scan();
                 let chain = self.chain.read().await;
                 // One pass over the mempool per message (not one per announced txid): a message
                 // can carry 1,000 unknown txids, and the mempool can hold 20,000 transactions.
-                let mempool_ids: HashSet<&str> = if new_items
-                    .iter()
-                    .any(|i| i.inv_type == InvType::Transaction)
-                {
+                let mempool_ids: HashSet<&str> = if may_scan {
                     chain.mempool.iter().map(|t| t.txid.as_str()).collect()
                 } else {
                     HashSet::new()
@@ -1842,15 +1888,14 @@ impl Network {
                 // write buffer limit could stop it. The chain is reached
                 // through its own handle so that `self` stays free for
                 // `queue_message` while the read guard is held.
+                let may_scan = items.iter().any(|i| i.inv_type == InvType::Transaction)
+                    && self.take_mempool_scan();
                 let chain_handle = self.chain.clone();
                 let chain = chain_handle.read().await;
                 let mut asked: HashSet<String> = HashSet::new();
                 let mut not_found: Vec<Inventory> = Vec::new();
                 // One pass over the mempool per message, not one per requested txid.
-                let mempool_by_id: HashMap<&str, &crate::transaction::Transaction> = if items
-                    .iter()
-                    .any(|i| i.inv_type == InvType::Transaction)
-                {
+                let mempool_by_id: HashMap<&str, &crate::transaction::Transaction> = if may_scan {
                     chain.mempool.iter().map(|t| (t.txid.as_str(), t)).collect()
                 } else {
                     HashMap::new()
@@ -2491,6 +2536,11 @@ impl Network {
                         "[p2p] block {} from {} is an orphan; keeping it in the orphan pool",
                         height, id
                     );
+                }
+                // A block that was not kept (too far from the tip, or the pool is full) must not
+                // stay in `blocks_received` for good.
+                if !self.sync_state.orphan_pool.contains_key(&hash) {
+                    self.sync_state.connected_block(&hash);
                 }
             }
             Ok(BlockOutcome::Duplicate) => {
