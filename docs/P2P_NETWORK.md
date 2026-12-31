@@ -14,6 +14,8 @@ Each message has a header containing:
 
 When two nodes connect, they exchange `version` and `verack` messages to establish compatibility and share their current chain height. The protocol version is 2; a peer that announces a lower version is refused.
 
+The user agent of the `version` message ends with a marker, `[net=<16 hex>,rules=<16 hex>]`. `net` is the start of the consensus (genesis) fingerprint. `rules` is the start of the fingerprint of the rules in force at the height the peer announces (`start_height`); an era of the rule schedule that has not activated at that height is not part of it, so nodes that do and do not ship a future era still agree until its height. A peer whose `net` differs is on another network and is refused; a peer whose `rules` differ from ours at its own height follows other consensus rules (it did not install the release that is active there, or runs a modified build) and is refused with a clear reason before it can desynchronize at the first block that is judged differently. The marker lives in the user agent because a node of an older release reads that field as free text but refuses extra bytes in the message; a peer without a well-formed marker is accepted (nothing to compare). The check is not a security boundary: anyone can leave the marker out. It only catches honest misconfiguration early. The marker does not change `PROTOCOL_VERSION`.
+
 ## Anti-Eclipse Mechanisms
 
 1. **Anchors:** Persists up to 2 block-relay-only connections across restarts (`anchors.dat`).

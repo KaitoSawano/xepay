@@ -248,32 +248,116 @@ fn wallet_file_never_contains_the_passphrase() {
     w.encrypt(pass).expect("encrypt");
     w.save_to(&path).expect("save");
 
-    let text = std::fs::read_to_string(&path).expect("read wallet file");
+    let bytes = std::fs::read(&path).expect("read wallet file");
     assert!(
-        !text.contains(pass),
+        !contains(&bytes, pass.as_bytes()),
         "the passphrase is stored in wallet.dat"
     );
     assert!(
-        !text.contains("cached_password"),
+        !contains(&bytes, b"cached_password"),
         "the passphrase field is stored in wallet.dat"
     );
 
-    // An encrypted wallet can be loaded and saved again without the passphrase.
-    let loaded = Wallet::load_from(&path).expect("load");
+    // The file is sealed: it opens with the passphrase and with nothing else.
+    let loaded = Wallet::load_with_password(&path, pass).expect("load");
     assert!(loaded.encrypted);
     assert!(loaded.cached_password.is_none());
-    loaded.save_to(&path).expect("save without a passphrase");
+    let wrong = Wallet::load_with_password(&path, "another passphrase")
+        .expect_err("a wrong passphrase must not open the file");
+    assert!(wrong.contains("wrong passphrase"), "{}", wrong);
+    let before = std::fs::read(&path).expect("read wallet file");
+    // Without the passphrase the sealed file is not replaced by a readable one.
+    let refused = loaded
+        .save_to(&path)
+        .expect_err("a locked wallet must not overwrite a sealed file");
+    assert!(refused.contains("sealed"), "{}", refused);
+    assert_eq!(before, std::fs::read(&path).expect("read wallet file"));
 
-    // After a decrypt the passphrase is kept in memory only, and a re-save is still encrypted.
+    // After a decrypt the passphrase is kept in memory only, and a re-save is still sealed.
     let unlocked = loaded.decrypt(pass).expect("decrypt");
     unlocked.save_to(&path).expect("re-save");
-    let text = std::fs::read_to_string(&path).expect("read wallet file");
-    assert!(!text.contains(pass));
-    assert!(Wallet::load_from(&path).expect("reload").encrypted);
+    let bytes = std::fs::read(&path).expect("read wallet file");
+    assert!(!contains(&bytes, pass.as_bytes()));
+    assert!(
+        Wallet::load_with_password(&path, pass)
+            .expect("reload")
+            .encrypted
+    );
 }
 
-// A wallet file written by an older version still holds the passphrase. Loading it
-// must work, and the next save must drop it.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+// A sealed wallet.dat shows nothing: no key, no address, no label, no JSON.
+#[test]
+fn sealed_wallet_file_shows_nothing_readable() {
+    use xepay::wallet::Wallet;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("wallet.dat");
+    let pass = "correct horse battery staple";
+
+    let mut w = Wallet::new();
+    let address = w.add_new_address("my-secret-label".to_string());
+    let public_key = w.get_entry(&address).expect("entry").public_key.clone();
+    w.encrypt(pass).expect("encrypt");
+    w.save_to(&path).expect("save");
+
+    assert!(Wallet::file_is_sealed(&path));
+    let bytes = std::fs::read(&path).expect("read wallet file");
+    for needle in [
+        address.as_bytes(),
+        public_key.as_bytes(),
+        b"my-secret-label".as_slice(),
+        b"entries".as_slice(),
+        b"public_key".as_slice(),
+        b"{".as_slice(),
+    ] {
+        assert!(
+            !contains(&bytes, needle),
+            "wallet.dat shows {:?}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+
+    // Without the passphrase the file does not load, and says why.
+    let err = Wallet::load_from(&path).expect_err("a locked wallet must not load");
+    assert!(err.contains("wallet is locked"), "{}", err);
+
+    // A cut-off or changed file is an error, never a wallet.
+    let mut damaged = bytes.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    std::fs::write(&path, &damaged).expect("write");
+    let changed = Wallet::load_with_password(&path, pass).expect_err("a changed file");
+    assert!(changed.contains("damaged"), "{}", changed);
+    std::fs::write(&path, &bytes[..20]).expect("write");
+    let cut = Wallet::load_with_password(&path, pass).expect_err("a cut-off file");
+    assert!(cut.contains("cut off"), "{}", cut);
+}
+
+// Every save writes a new salt and a new nonce, so the same wallet never gives the same bytes.
+#[test]
+fn sealed_wallet_file_changes_on_every_save() {
+    use xepay::wallet::Wallet;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("wallet.dat");
+    let pass = "correct horse battery staple";
+
+    let mut w = Wallet::new();
+    w.add_new_address("main".to_string());
+    w.encrypt(pass).expect("encrypt");
+    w.save_to(&path).expect("save");
+    let first = std::fs::read(&path).expect("read");
+    w.save_to(&path).expect("save again");
+    let second = std::fs::read(&path).expect("read");
+    assert_ne!(&first[8..36], &second[8..36], "salt and nonce were reused");
+}
+
+// A wallet file written by an older version still holds the passphrase, as plain JSON. Loading
+// it must work, and the next save must drop it.
 #[test]
 fn wallet_file_of_an_older_version_is_cleaned_on_save() {
     use xepay::wallet::Wallet;
@@ -285,18 +369,23 @@ fn wallet_file_of_an_older_version_is_cleaned_on_save() {
     let mut w = Wallet::new();
     w.add_new_address("main".to_string());
     w.encrypt(pass).expect("encrypt");
-    w.save_to(&path).expect("save");
 
-    let mut value: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+    // The old format: JSON, secrets encrypted one by one, and the passphrase next to them.
+    let mut value: serde_json::Value = serde_json::to_value(&w).expect("json");
     value["cached_password"] = serde_json::Value::String(pass.to_string());
     std::fs::write(&path, serde_json::to_string(&value).expect("json")).expect("write");
+    assert!(!Wallet::file_is_sealed(&path));
 
     let loaded = Wallet::load_from(&path).expect("an old wallet file must still load");
     assert!(loaded.cached_password.is_none());
     loaded.save_to(&path).expect("save");
-    let text = std::fs::read_to_string(&path).expect("read wallet file");
-    assert!(!text.contains(pass));
+    let bytes = std::fs::read(&path).expect("read wallet file");
+    assert!(!contains(&bytes, pass.as_bytes()));
+
+    // Once the passphrase is known the file is sealed.
+    let unlocked = loaded.decrypt(pass).expect("decrypt");
+    unlocked.save_to(&path).expect("save");
+    assert!(Wallet::file_is_sealed(&path));
 }
 
 // A broken salt must be an error, not a silent fall back to an empty salt.

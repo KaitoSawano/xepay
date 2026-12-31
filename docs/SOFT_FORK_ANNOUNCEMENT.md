@@ -45,5 +45,9 @@ a soft fork: it is a new network and is out of scope here (see `docs/GENESIS_AND
 * Make the rule stricter whenever possible: blocks of upgraded miners stay valid for old nodes.
 * A looser rule needs every node to upgrade before the height.
 * Changing a rule without an activation height splits the node from the majority at the first block that differs.
+* The handshake announces the rules in force at the sender's height (`docs/P2P_NETWORK.md`). Before the activation
+  height an upgraded and a non-upgraded node still connect. From the activation height on, an upgraded node refuses a
+  peer that announces the old rules, so a node that did not upgrade loses its upgraded peers (also when the new rule was
+  stricter and it could have followed). Older releases that send no marker are accepted.
 * `SUBSIDY_HALVING_INTERVAL` moves the era counter: use it only for changes that do not let the reward grow.
   `MAX_SUPPLY` (a genesis parameter) stays the hard cap.

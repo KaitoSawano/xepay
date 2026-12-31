@@ -156,9 +156,20 @@ impl RpcHandler {
             None => return RpcResponse::err("walletpassphrase requires a password"),
         };
 
-        let w = match Wallet::load_default() {
+        // One reader and writer of wallet.dat at a time: the first unlock of a wallet file of an
+        // older release rewrites it as a sealed file.
+        let _wallet_guard = wallet_write_guard();
+
+        // A sealed wallet file needs the passphrase to be opened at all.
+        let w = match Wallet::load_default_with_password(&pass) {
             Ok(w) => w,
-            Err(_) => return RpcResponse::err("wallet not found"),
+            Err(e) => {
+                return if datadir::wallet_path().exists() {
+                    RpcResponse::err(&format!("failed to decrypt wallet: {}", e))
+                } else {
+                    RpcResponse::err("wallet not found")
+                };
+            }
         };
 
         // Optional second parameter: seconds until the wallet locks again.
@@ -179,6 +190,14 @@ impl RpcHandler {
 
         match w.decrypt(&pass) {
             Ok(_) => {
+                // The wallet file reader of this process opens a sealed file with it.
+                Wallet::remember_passphrase(Some(pass.clone()));
+                // A wallet file of an older release is plain JSON: seal it now.
+                if w.encrypted && !Wallet::file_is_sealed(&datadir::wallet_path()) {
+                    if let Err(e) = w.save_default() {
+                        eprintln!("[wallet] could not seal wallet.dat: {}", e);
+                    }
+                }
                 {
                     let mut lock = self.state.wallet_password.blocking_write();
                     *lock = Some(pass);
@@ -196,6 +215,7 @@ impl RpcHandler {
                         // A newer unlock (or an explicit lock) owns the state now.
                         if counter.load(Ordering::SeqCst) == generation {
                             *password.blocking_write() = None;
+                            Wallet::remember_passphrase(None);
                         }
                     });
                 }
@@ -215,6 +235,7 @@ impl RpcHandler {
             .wallet_unlock_generation
             .fetch_add(1, Ordering::SeqCst);
         *self.state.wallet_password.blocking_write() = None;
+        Wallet::remember_passphrase(None);
         RpcResponse::ok(json!({ "message": "wallet locked" }))
     }
 
@@ -226,7 +247,7 @@ impl RpcHandler {
 
         let mut w = match Wallet::load_default() {
             Ok(w) => w,
-            Err(_) => return RpcResponse::err("wallet not found"),
+            Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
         };
 
         if w.encrypted {
@@ -256,7 +277,7 @@ impl RpcHandler {
     pub(in crate::rpc) fn m_dumpwallet(&self) -> RpcResponse {
         let mut w = match Wallet::load_default() {
             Ok(w) => w,
-            Err(_) => return RpcResponse::err("wallet not found"),
+            Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
         };
 
         if w.encrypted {
@@ -293,7 +314,7 @@ impl RpcHandler {
 pub(in crate::rpc) fn m_getlistwallet(chain_arc: Arc<RwLock<Blockchain>>) -> RpcResponse {
     let w = match Wallet::load_default() {
         Ok(w) => w,
-        Err(_) => return RpcResponse::err("wallet not found"),
+        Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
     };
 
     let chain = chain_arc.blocking_read();
@@ -448,7 +469,7 @@ pub(in crate::rpc) fn m_encryptwallet(req: &RpcRequest) -> RpcResponse {
 
     let mut w = match Wallet::load_default() {
         Ok(w) => w,
-        Err(_) => return RpcResponse::err("wallet not found"),
+        Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
     };
 
     if w.encrypted {
@@ -474,7 +495,7 @@ pub(in crate::rpc) fn m_getaddressinfo(req: &RpcRequest) -> RpcResponse {
 
     let w = match Wallet::load_default() {
         Ok(w) => w,
-        Err(_) => return RpcResponse::err("wallet not found"),
+        Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
     };
 
     match w.get_entry(&addr) {
@@ -505,7 +526,7 @@ pub(in crate::rpc) fn m_setlabel(req: &RpcRequest) -> RpcResponse {
 
     let mut w = match Wallet::load_default() {
         Ok(w) => w,
-        Err(_) => return RpcResponse::err("wallet not found"),
+        Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
     };
 
     if w.encrypted {
@@ -575,7 +596,7 @@ pub(in crate::rpc) fn m_backupwallet(req: &RpcRequest) -> RpcResponse {
 pub(in crate::rpc) fn m_getaddtowallet() -> RpcResponse {
     let w = match Wallet::load_default() {
         Ok(w) => w,
-        Err(_) => return RpcResponse::err("wallet not found"),
+        Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
     };
 
     match w.default_address() {

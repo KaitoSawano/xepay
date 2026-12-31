@@ -30,6 +30,9 @@ key chain of one seed is the only derivation scheme.
 - Encrypt: `./xepay encryptwallet "<password>"` (AES-256-GCM, key from PBKDF2-HMAC-SHA256 with 600,000 iterations and a random 16-byte salt; the password must not be empty).
 - Unlock: `./xepay walletpassphrase "<password>" [seconds]`. With `seconds` (1 to 86400) the wallet locks itself again after that time. Without it the wallet stays unlocked until `walletlock` or a restart, so use a timeout.
 - Lock: `./xepay walletlock` forgets the password held in memory.
+- An encrypted `wallet.dat` is a single sealed file (marker, random 16-byte salt, random 12-byte nonce and the AES-256-GCM ciphertext of the whole wallet). Nothing in it can be read without the password: not the keys, the addresses or the labels. A new salt and nonce are written on every save.
+- While the wallet is locked, the commands that read it (`getlistwallet`, `getaddressinfo`, `getbalance`, sending, ...) answer "the wallet is locked. Run walletpassphrase first." Unlock it first. `backupwallet` still works while it is locked: it copies the sealed file.
+- A wallet file of an earlier release (readable JSON with encrypted keys) still opens; it is sealed the first time you unlock the wallet. A wallet that was never encrypted stays readable JSON: run `encryptwallet`.
 - The password is kept in the node's memory only while the wallet is unlocked. It is never written to `wallet.dat`.
 - Passing the password on the command line can leave it in your shell history and in the process list. Clear the history, or call the RPC from a script that reads the password from a protected place.
 - Anyone who has root on the machine can read an unlocked wallet from memory; encryption protects a copy or a backup of the file, not a compromised server.

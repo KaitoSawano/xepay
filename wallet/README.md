@@ -13,7 +13,7 @@ Wallet commands are served by `rpc/src/handlers/wallet.rs`.
 | `accounts.rs` | The addresses of a wallet |
 | `encrypt.rs` | Encrypting and decrypting the keys of a wallet (AES-256-GCM, PBKDF2 key). |
 | `entry.rs` | One key of the wallet. |
-| `file.rs` | Reading and writing `wallet.dat`. |
+| `file.rs` | Reading and writing `wallet.dat` (an encrypted wallet is one sealed AES-256-GCM file). |
 | `wallet.rs` | Wallet management for XEPAY. |
 
 Tests: `tests/src/integration/` (Rust, run with `cargo test --features skip-pow --release --test integration`), and the unit tests inside the files.

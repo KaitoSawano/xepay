@@ -138,6 +138,49 @@ pub fn rules_fingerprint() -> String {
     rules_fingerprint_for(spec::current_network())
 }
 
+/// Fingerprint of the rules that are IN FORCE at `height` on `network`: the base
+/// rule set plus the eras of the shipped schedule that have activated by then
+/// (`activation_height <= height`), and the fixed activation heights. An era that
+/// has not activated yet is left out, so a node that already ships a future era
+/// and a node that does not agree until that height is reached.
+///
+/// The P2P handshake announces a short form of it (see `p2p/src/session/handshake.rs`).
+/// It contains no storage or policy setting (nothing like `UNDO_RETENTION`): two
+/// builds that differ only in such a setting must still talk to each other.
+pub fn rules_in_force_fingerprint_for(network: Network, height: u64) -> String {
+    let schedule = rules::rule_schedule_for(network);
+    let active = schedule
+        .iter()
+        .take_while(|era| era.activation_height <= height)
+        .count();
+    let (state_root_activation, xephash_activation) = match network {
+        Network::Main => (
+            rules::STATE_ROOT_ACTIVATION_MAIN,
+            rules::XEPHASH_ACTIVATION_MAIN,
+        ),
+        Network::Test => (
+            rules::STATE_ROOT_ACTIVATION_TEST,
+            rules::XEPHASH_ACTIVATION_TEST,
+        ),
+        Network::Regtest => (
+            rules::STATE_ROOT_ACTIVATION_REGTEST,
+            rules::XEPHASH_ACTIVATION_REGTEST,
+        ),
+    };
+    let parts: Vec<String> = vec![
+        "xepay-rules-in-force".to_string(),
+        rules::schedule_fingerprint_in(&schedule[..active]),
+        state_root_activation.to_string(),
+        xephash_activation.to_string(),
+    ];
+    sha3_256_hex(parts.join("|").as_bytes())
+}
+
+/// Rules in force at `height` on the running network.
+pub fn rules_in_force_fingerprint(height: u64) -> String {
+    rules_in_force_fingerprint_for(spec::current_network(), height)
+}
+
 /// Informational fingerprint of ALL parameters of this build: the fatal
 /// parameters (`consensus_fingerprint_for`) followed by the rule parameters
 /// (`rules_fingerprint_for`). It is NOT used by consensus and does not

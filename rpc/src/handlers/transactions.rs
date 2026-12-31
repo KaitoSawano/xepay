@@ -219,7 +219,7 @@ impl RpcHandler {
 
         let mut wallet = match Wallet::load_default() {
             Ok(w) => w,
-            Err(_) => return RpcResponse::err("wallet not found"),
+            Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
         };
 
         if wallet.encrypted {
@@ -441,7 +441,7 @@ impl RpcHandler {
 
         let mut wallet = match Wallet::load_default() {
             Ok(w) => w,
-            Err(_) => return RpcResponse::err("wallet not found"),
+            Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
         };
 
         if wallet.encrypted {

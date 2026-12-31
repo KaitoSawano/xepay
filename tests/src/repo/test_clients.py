@@ -686,17 +686,20 @@ class NodeSourceTests(unittest.TestCase):
         self.assertEqual(used - set(x.METHODS), set())
 
     def test_the_wallet_file_is_never_replaced_by_an_empty_wallet_and_never_written_in_parallel(self):
-        """A wallet that cannot be read must stop the call, and the five calls that save wallet.dat take one lock."""
+        """A wallet that cannot be read must stop the call, and the calls that save wallet.dat take one lock."""
         text = read("rpc/src/handlers/wallet.rs")
         self.assertNotIn("unwrap_or_else(|_| Wallet {", text)
         self.assertIn("fn load_wallet_for_change()", text)
         self.assertIn("path.try_exists()", text)
-        self.assertEqual(text.count("w.save_default()"), 5)
-        self.assertEqual(text.count("let _wallet_guard = wallet_write_guard();"), 5)
+        # Five calls change the wallet; the first unlock also seals a wallet file of an older release.
+        self.assertEqual(text.count("w.save_default()"), 6)
+        self.assertEqual(text.count("let _wallet_guard = wallet_write_guard();"), 6)
         for name in ("m_getcreatewallet(", "m_getcreatewalletbech32(", "m_importprivkey(",
                      "m_encryptwallet(", "m_setlabel("):
             start = text.index("fn " + name)
             self.assertIn("wallet_write_guard()", text[start:start + 300], name)
+        start = text.index("fn m_walletpassphrase(")
+        self.assertIn("wallet_write_guard()", text[start:start + 900], "m_walletpassphrase(")
 
     def test_the_protocol_has_not_changed(self):
         rpc = read_rpc()

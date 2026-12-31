@@ -441,6 +441,37 @@ class SourceGuardTests(unittest.TestCase):
         peer = read("p2p/src/session/peer.rs")
         self.assertIn("if self.pending_ping.is_some()", peer)
 
+    def test_the_handshake_announces_and_checks_the_consensus_marker(self):
+        handshake = read("p2p/src/session/handshake.rs")
+        self.assertIn("announced_user_agent(chain.height())", handshake)
+        self.assertIn("check_consensus_tag(&msg.user_agent, msg.start_height)?;", handshake)
+        # The check runs before anything of the peer is recorded.
+        self.assertLess(
+            handshake.index("check_consensus_tag(&msg.user_agent"),
+            handshake.index("peer.protocol_version = msg.protocol_version;"),
+        )
+        # No new wire field: the version message still refuses trailing bytes.
+        message = read("p2p/src/wire/message.rs")
+        self.assertIn("unused trailing byte(s)", message)
+        consensus = read("consensus/src/mod.rs")
+        self.assertIn("pub fn rules_in_force_fingerprint_for", consensus)
+        self.assertIn("activation_height <= height", consensus)
+
+    def test_an_encrypted_wallet_file_is_sealed_as_a_whole(self):
+        wallet_file = read("wallet/src/file.rs")
+        self.assertIn('const SEALED_MAGIC: &[u8; 8] = b"XEPAYWL', wallet_file)
+        self.assertIn("aes_encrypt_bytes", wallet_file)
+        # A fresh salt and nonce for every save, a size limit for every read.
+        self.assertIn("random_hex(SEAL_SALT_LEN)", wallet_file)
+        self.assertIn("random_hex(SEAL_NONCE_LEN)", wallet_file)
+        self.assertIn("MAX_WALLET_FILE_BYTES", wallet_file)
+        # A readable file never replaces a sealed one.
+        self.assertIn("the wallet file is sealed", wallet_file)
+        # The passphrase is kept in memory only: it is set at unlock and dropped at lock/timeout.
+        handlers = read("rpc/src/handlers/wallet.rs")
+        self.assertIn("Wallet::remember_passphrase(Some(pass.clone()))", handlers)
+        self.assertEqual(handlers.count("Wallet::remember_passphrase(None)"), 2)
+
     def test_mempool_passes_of_inv_and_getdata_have_a_budget(self):
         network = read("p2p/src/network.rs")
         self.assertEqual(network.count("self.take_mempool_scan()"), 2)

@@ -76,3 +76,36 @@ pub fn aes_decrypt(
         .map_err(|e| format!("decryption failed: {}", e))?;
     String::from_utf8(plaintext).map_err(|e| e.to_string())
 }
+
+/// Encrypt bytes with AES-256-GCM. Returns the raw ciphertext (the 16 byte tag is at the end).
+/// The caller must never use one (key, nonce) pair twice.
+pub fn aes_encrypt_bytes(
+    key: &[u8; 32],
+    nonce_bytes: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if nonce_bytes.len() != 12 {
+        return Err("nonce must be exactly 12 bytes".to_string());
+    }
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let nonce = Nonce::from_slice(nonce_bytes);
+    cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|e| format!("encryption failed: {}", e))
+}
+
+/// Decrypt raw AES-256-GCM ciphertext. A wrong key or a changed byte is an error.
+pub fn aes_decrypt_bytes(
+    key: &[u8; 32],
+    nonce_bytes: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if nonce_bytes.len() != 12 {
+        return Err("nonce must be exactly 12 bytes".to_string());
+    }
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let nonce = Nonce::from_slice(nonce_bytes);
+    cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|e| format!("decryption failed: {}", e))
+}

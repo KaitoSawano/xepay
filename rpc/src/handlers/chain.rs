@@ -40,7 +40,7 @@ impl RpcHandler {
 
         let w = match Wallet::load_default() {
             Ok(w) => w,
-            Err(_) => return RpcResponse::err("wallet not found"),
+            Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
         };
         let chain = self.state.chain.blocking_read();
         let mut total: u64 = 0;
@@ -63,7 +63,7 @@ impl RpcHandler {
                     Some(e) => e.address.clone(),
                     None => return RpcResponse::err("wallet has no addresses"),
                 },
-                Err(_) => return RpcResponse::err("wallet not found"),
+                Err(e) => return RpcResponse::err(&Wallet::open_error_message(&e)),
             },
         };
 
