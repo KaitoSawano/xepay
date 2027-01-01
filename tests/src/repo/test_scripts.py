@@ -9,6 +9,7 @@ nothing in the real tree is touched and nothing is built. The release script is 
 platform and its archives are opened and compared byte for byte.
 """
 
+import re
 import hashlib
 import importlib.util
 import io
@@ -70,6 +71,12 @@ def quiet(function, *args, **kwargs):
     with redirect_stdout(out), redirect_stderr(err):
         result = function(*args, **kwargs)
     return result, out.getvalue(), err.getvalue()
+
+
+def without_man_month(text):
+    """The bump script stamps the current month in the .TH line of the manual pages, so a test
+    that runs in another month than the one in the files must not compare it."""
+    return re.sub(r'(\.TH \S+ \d+ )"[A-Za-z]+ \d{4}"', r'\1"MONTH"', text)
 
 
 class BumpVersionTests(unittest.TestCase):
@@ -141,7 +148,8 @@ class BumpVersionTests(unittest.TestCase):
         self.run_main("9.9.9")
         after = snapshot(self.root)
         for name, data in before.items():
-            old_lines, new_lines = data.decode().splitlines(), after[name].decode().splitlines()
+            old_lines = without_man_month(data.decode()).splitlines()
+            new_lines = without_man_month(after[name].decode()).splitlines()
             if name == "packaging/src/rpm/xepay.spec":
                 # the changelog entry adds three lines (entry, text, empty line)
                 self.assertEqual(len(new_lines), len(old_lines) + 3, name)
@@ -163,6 +171,11 @@ class BumpVersionTests(unittest.TestCase):
                 start = added.index("@@")
                 end = added.index("\n\n", start) + 2
                 self.assertEqual((added[:start] + added[end:]).replace("@@", ""), data.decode(), name)
+                continue
+            if name.startswith("man/"):
+                self.assertEqual(
+                    without_man_month(after[name].decode()), without_man_month(data.decode()), name
+                )
                 continue
             self.assertEqual(after[name], data, name)
         self.assertEqual(set(after) - set(before), {"docs/release-history/release-v9.9.9.md"})

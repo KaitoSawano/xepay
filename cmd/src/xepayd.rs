@@ -185,6 +185,30 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
 
     let _ = Block::genesis();
 
+    // The data directory is sealed (docs/WALLET.md has the wallet, docs/SECURITY.md the rest): the
+    // key is read or made BEFORE any store is opened. A key file that cannot be read stops the
+    // start: plain data must never be written next to sealed data.
+    match xepay::seal::init(&xepay::datadir::datadir()) {
+        Ok(status) => {
+            if status.new_key {
+                println!("[seal] data.key was created; keep it with the data directory");
+            }
+            if status.plain_chain_data {
+                println!(
+                    "[seal] the chain data of this folder is from an earlier release and stays \
+                     readable; the small files are sealed. To seal the chain data as well, stop \
+                     the node, move blocks, chainstate, state_db and undo away and sync again"
+                );
+            } else {
+                println!("[seal] the data directory is sealed");
+            }
+        }
+        Err(e) => {
+            eprintln!("[seal] FATAL: {}", e);
+            std::process::exit(1);
+        }
+    }
+
     let chain = match storage::load_chain() {
         Ok(c) => Arc::new(RwLock::new(c)),
         Err(e) => {

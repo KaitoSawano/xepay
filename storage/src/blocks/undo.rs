@@ -85,7 +85,7 @@ pub fn save(undo: &UndoData) -> Result<(), String> {
 
     let encoded = bincode::serialize(undo).map_err(|e| e.to_string())?;
     // Temporary file + fsync + rename (see datadir::write_atomic).
-    datadir::write_atomic(&path, &encoded, false).map_err(|e| e.to_string())?;
+    datadir::write_sealed(&path, &encoded, false).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -97,7 +97,7 @@ pub fn load(height: u64) -> Result<Option<UndoData>, String> {
     if !path.exists() {
         return Ok(None);
     }
-    let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let data = datadir::read_sealed(&path).map_err(|e| e.to_string())?;
     let undo: UndoData = bincode::deserialize(&data).map_err(|e| e.to_string())?;
     Ok(Some(undo))
 }

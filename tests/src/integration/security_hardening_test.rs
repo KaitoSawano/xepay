@@ -407,3 +407,190 @@ fn key_derivation_rejects_a_broken_salt() {
     assert_eq!(a, b);
     assert_ne!(a, try_derive_key("other", good).expect("good salt"));
 }
+
+// ---------------------------------------------------------------------------
+// Sealed data directory (`xepay::seal`). The tests seal in their own thread only, so the tests
+// that run at the same time are not affected.
+// ---------------------------------------------------------------------------
+
+/// Stops sealing in the calling thread when a test ends, also when it panics.
+struct SealGuard;
+
+impl SealGuard {
+    fn on(chain: bool) -> SealGuard {
+        xepay::seal::set_for_this_thread([9u8; 32], chain);
+        SealGuard
+    }
+}
+
+impl Drop for SealGuard {
+    fn drop(&mut self) {
+        xepay::seal::reset_this_thread();
+    }
+}
+
+fn file_bytes_below(dir: &std::path::Path) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for entry in std::fs::read_dir(&d).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                out.push(bytes);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn sealed_small_files_show_nothing_and_only_open_in_their_place() {
+    let _seal = SealGuard::on(false);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("mempool.json");
+    let text = br#"[{"to":"address-that-must-not-show","amount":42}]"#;
+
+    xepay::datadir::write_sealed(&path, text, false).expect("write");
+    let raw = std::fs::read(&path).expect("read");
+    assert!(!contains(&raw, b"address-that-must-not-show"));
+    assert!(!contains(&raw, b"amount"));
+    assert!(raw.starts_with(b"XEPAYSL"));
+    assert_eq!(xepay::datadir::read_sealed(&path).expect("open"), text);
+
+    // A changed byte does not open.
+    let mut damaged = raw.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    std::fs::write(&path, &damaged).expect("write");
+    let err = xepay::datadir::read_sealed(&path).expect_err("a changed file");
+    assert!(err.to_string().contains("does not open"), "{}", err);
+
+    // The same bytes under another file name do not open either.
+    let other = dir.path().join("banlist.json");
+    std::fs::write(&other, &raw).expect("write");
+    let err = xepay::datadir::read_sealed(&other).expect_err("another place");
+    assert!(err.to_string().contains("does not open"), "{}", err);
+
+    // A plain file of an earlier release is still read.
+    let plain = dir.path().join("anchors.dat");
+    std::fs::write(&plain, text).expect("write");
+    assert_eq!(xepay::datadir::read_sealed(&plain).expect("plain"), text);
+}
+
+#[test]
+fn a_sealed_file_without_the_key_is_an_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("mempool.json");
+    {
+        let _seal = SealGuard::on(false);
+        xepay::datadir::write_sealed(&path, b"[]", false).expect("write");
+    }
+    xepay::seal::off_for_this_thread();
+    let _reset = SealGuard;
+    let err = xepay::datadir::read_sealed(&path).expect_err("no key");
+    assert!(err.to_string().contains("data.key"), "{}", err);
+}
+
+#[test]
+fn sealed_database_values_are_unreadable_and_come_back() {
+    use xepay::storage::kv::KvDb;
+
+    let _seal = SealGuard::on(true);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("state_db");
+    {
+        let mut db = KvDb::open(&path).expect("open");
+        db.put(b"key-1", b"value-that-must-not-show-1").expect("put");
+        db.put(b"key-2", b"value-that-must-not-show-2").expect("put");
+        db.delete(b"key-2").expect("delete");
+        db.flush().expect("flush");
+    }
+    for bytes in file_bytes_below(dir.path()) {
+        assert!(
+            !contains(&bytes, b"value-that-must-not-show"),
+            "a database file shows a value"
+        );
+    }
+    let mut db = KvDb::open(&path).expect("reopen");
+    assert_eq!(
+        db.get(b"key-1").expect("get"),
+        Some(b"value-that-must-not-show-1".to_vec())
+    );
+    assert_eq!(db.get(b"key-2").expect("get"), None);
+    let entries = db.entries().expect("entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].1, b"value-that-must-not-show-1".to_vec());
+    let scanned = db.scan(b"key", b"key", 10).expect("scan");
+    assert_eq!(scanned, entries);
+}
+
+#[test]
+fn sealed_block_records_are_unreadable_and_come_back() {
+    use xepay::storage::{BlockStatus, BlockStore};
+
+    let _seal = SealGuard::on(true);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = BlockStore::open(&dir.path().join("blocks")).expect("open");
+    let genesis = Block::genesis();
+    store
+        .write_block(&genesis, BlockStatus::Active)
+        .expect("write");
+
+    // The block file holds nothing readable (the index keeps the hash as a KEY, which stays
+    // readable).
+    let record = std::fs::read(dir.path().join("blocks").join("blk00000.dat")).expect("block file");
+    assert!(
+        !contains(&record, genesis.hash.as_bytes()),
+        "a block file shows the hash of a block"
+    );
+    assert!(!contains(&record, genesis.previous_hash.as_bytes()));
+    let back = store
+        .read_block(&genesis.hash)
+        .expect("read")
+        .expect("the block is stored");
+    assert_eq!(back.hash, genesis.hash);
+}
+
+#[test]
+fn the_key_file_decides_what_is_sealed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // `decide` reads or makes the key file and switches nothing on, so the other tests that run
+    // at the same time are not touched.
+    // A new folder: key made, chain data sealed.
+    let (_, _, status) = xepay::seal::decide(dir.path()).expect("decide");
+    assert!(status.new_key && status.chain_sealed && !status.plain_chain_data);
+    let text = std::fs::read_to_string(dir.path().join("data.key")).expect("key file");
+    assert!(text.contains("chain=1"));
+
+    // The same folder again: the same key.
+    let (_, _, again) = xepay::seal::decide(dir.path()).expect("decide again");
+    assert!(!again.new_key && again.chain_sealed);
+    assert_eq!(
+        text,
+        std::fs::read_to_string(dir.path().join("data.key")).expect("key file")
+    );
+
+    // A folder with chain data of an earlier release and no key: the chain data stays plain.
+    let old = tempfile::tempdir().expect("temp dir");
+    std::fs::create_dir_all(old.path().join("blocks")).expect("dir");
+    std::fs::write(old.path().join("blocks").join("blk00000.dat"), b"x").expect("file");
+    let (_, _, status) = xepay::seal::decide(old.path()).expect("decide old");
+    assert!(status.new_key && !status.chain_sealed && status.plain_chain_data);
+    assert!(std::fs::read_to_string(old.path().join("data.key"))
+        .expect("key file")
+        .contains("chain=0"));
+
+    // When that chain data is removed (a new sync), the folder switches to sealing.
+    std::fs::remove_dir_all(old.path().join("blocks")).expect("remove");
+    let (_, _, status) = xepay::seal::decide(old.path()).expect("decide after the removal");
+    assert!(!status.new_key && status.chain_sealed);
+
+    // A key file that is no key stops the start.
+    let broken = tempfile::tempdir().expect("temp dir");
+    std::fs::write(broken.path().join("data.key"), "not a key").expect("file");
+    let err = xepay::seal::decide(broken.path()).expect_err("a broken key file");
+    assert!(err.contains("data.key"), "{}", err);
+}

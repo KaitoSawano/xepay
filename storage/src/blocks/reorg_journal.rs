@@ -66,7 +66,7 @@ pub fn path() -> PathBuf {
 pub fn write(journal: &ReorgJournal) -> Result<(), String> {
     datadir::ensure_dirs().map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec(journal).map_err(|e| e.to_string())?;
-    datadir::write_atomic(&path(), &bytes, false).map_err(|e| e.to_string())
+    datadir::write_sealed(&path(), &bytes, false).map_err(|e| e.to_string())
 }
 
 /// Read the journal. `Ok(None)` when there is none. A file that exists but
@@ -74,7 +74,7 @@ pub fn write(journal: &ReorgJournal) -> Result<(), String> {
 /// block index whose state it cannot judge.
 pub fn read() -> Result<Option<ReorgJournal>, String> {
     let p = path();
-    let bytes = match std::fs::read(&p) {
+    let bytes = match datadir::read_sealed(&p) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {}", p.display(), e)),

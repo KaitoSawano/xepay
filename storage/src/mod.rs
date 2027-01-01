@@ -407,7 +407,7 @@ fn load_chain_with(allow_repair: bool) -> std::io::Result<Blockchain> {
     // The list is built with a set: a `Vec::contains` per address made this quadratic.
     let mut seed = vec![crate::chain::addresses::GENESIS_ENTRY.to_string()];
     let snapshot_path = datadir::chainstate_dir().join("state_snapshot.json");
-    if let Ok(data) = std::fs::read_to_string(&snapshot_path) {
+    if let Ok(data) = datadir::read_sealed_string(&snapshot_path) {
         if let Ok(map) =
             serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(&data)
         {
@@ -833,7 +833,7 @@ pub fn save_state_snapshot(chain: &Blockchain) -> std::io::Result<()> {
         "save",
         &format!("snapshot: json built, {} bytes", json.len()),
     );
-    datadir::write_atomic(
+    datadir::write_sealed(
         &datadir::chainstate_dir().join("state_snapshot.json"),
         json.as_bytes(),
         false,
@@ -943,11 +943,11 @@ pub fn load_blocks() -> std::io::Result<Vec<Block>> {
 
 pub fn save_mempool(mempool: &[crate::transaction::Transaction]) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(mempool).map_err(Error::other)?;
-    datadir::write_atomic(&datadir::mempool_path(), json.as_bytes(), false)
+    datadir::write_sealed(&datadir::mempool_path(), json.as_bytes(), false)
 }
 
 pub fn load_mempool() -> std::io::Result<Vec<crate::transaction::Transaction>> {
-    let data = std::fs::read_to_string(datadir::mempool_path())?;
+    let data = datadir::read_sealed_string(&datadir::mempool_path())?;
     let v: Vec<crate::transaction::Transaction> =
         serde_json::from_str(&data).map_err(Error::other)?;
     Ok(v)

@@ -232,10 +232,14 @@ fn main() {
         }
         "getblock" => {
             if args.len() < 3 {
-                println!("usage: xepay getblock \"<hash>\"");
+                println!("usage: xepay getblock \"<hash>\" [verbosity]");
                 return;
             }
-            rpc::call_and_print("getblock", vec![json!(args[2])]);
+            let mut params = vec![json!(args[2])];
+            if let Some(verbosity) = args.get(3) {
+                params.push(json!(verbosity));
+            }
+            rpc::call_and_print("getblock", params);
         }
         "getrawtransaction" => {
             if args.len() < 3 {
@@ -454,7 +458,7 @@ fn print_help() {
     println!("  getgenesis                          genesis block details");
     println!("  getblockhash <height>               hash of the block at the given height");
     println!("  getblockheader \"<hash>\"             block header details for the given hash");
-    println!("  getblock \"<hash>\"                   block details for the given hash");
+    println!("  getblock \"<hash>\" [verbosity]       block for the given hash, in hex (0 = raw block, 1 = txids, 2, 3 = with text)");
     println!("  getrawtransaction \"<txid>\"          transaction details for the given txid");
     println!("  decoderawtransaction \"<txid>\"       decode a transaction in a readable format");
     println!("  testmempoolaccept \"<txid>\"          test whether a transaction would be accepted into the mempool");

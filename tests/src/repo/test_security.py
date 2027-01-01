@@ -472,10 +472,61 @@ class SourceGuardTests(unittest.TestCase):
         self.assertIn("Wallet::remember_passphrase(Some(pass.clone()))", handlers)
         self.assertEqual(handlers.count("Wallet::remember_passphrase(None)"), 2)
 
+    def test_the_data_directory_is_sealed_in_every_place_that_keeps_data(self):
+        seal = read("node/src/seal.rs")
+        self.assertIn('b"XEPAYSL', seal)
+        self.assertIn("aes_encrypt_aad", seal)
+        self.assertIn("random_hex(NONCE_LEN)", seal)
+        # The node reads or makes the key before it opens any store.
+        daemon = read("cmd/src/xepayd.rs")
+        self.assertLess(
+            daemon.index("xepay::seal::init("), daemon.index("storage::load_chain()")
+        )
+        self.assertIn("std::process::exit(1)", daemon[daemon.index("xepay::seal::init(") :])
+        # Small files go through write_sealed / read_sealed ...
+        for path in (
+            "storage/src/blocks/undo.rs",
+            "storage/src/blocks/reorg_journal.rs",
+            "p2p/src/discovery/anchors.rs",
+            "p2p/src/session/banman.rs",
+        ):
+            text = read(path)
+            self.assertIn("write_sealed(", text, path)
+            self.assertIn("read_sealed", text, path)
+            self.assertNotIn("write_atomic(", text, path)
+        storage = read("storage/src/mod.rs")
+        self.assertEqual(storage.count("write_sealed("), 2)
+        self.assertNotIn("write_atomic(", storage)
+        # ... and the block records and the database values are sealed on every path.
+        store = read("storage/src/blocks/block_store.rs")
+        self.assertIn("seal_chain(BLOCK_AAD", store)
+        self.assertIn("unseal_chain(BLOCK_AAD", store)
+        self.assertIn("unseal_chain", read("storage/src/blocks/repair.rs"))
+        kv = read("storage/src/kv/mod.rs")
+        self.assertIn("self.sealed_batch(batch)?", kv)
+        self.assertGreaterEqual(kv.count("self.open_value("), 3)
+
     def test_mempool_passes_of_inv_and_getdata_have_a_budget(self):
         network = read("p2p/src/network.rs")
         self.assertEqual(network.count("self.take_mempool_scan()"), 2)
         self.assertIn("MAX_MEMPOOL_SCANS_PER_SECOND", network)
+
+    def test_getblock_shows_hex_and_not_raw_text(self):
+        render = read("rpc/src/render.rs")
+        for needle in ("fn text_hex", "fn tx_json", "fn block_json", "fn block_hex"):
+            self.assertIn(needle, render)
+        # the default view has no raw text field; verbosity 3 adds it
+        self.assertIn('"note_hex"', render)
+        self.assertIn("if readable {", render)
+        chain = read("rpc/src/handlers/chain.rs")
+        self.assertIn("render::block_json(", chain)
+        self.assertIn("render::block_hex(", chain)
+        self.assertNotIn('"transactions": block.transactions', chain)
+        self.assertNotIn('"transactions": g.transactions,', chain)
+        self.assertIn("verbosity must be 0, 1, 2 or 3", chain)
+        self.assertIn("pub mod render;", read("rpc/src/rpc.rs"))
+        self.assertIn("render.rs", read("rpc/README.md"))
+        self.assertIn("[verbosity]", read("docs/RPC_API.md") + read("cmd/src/xepay.rs"))
 
 
 if __name__ == "__main__":

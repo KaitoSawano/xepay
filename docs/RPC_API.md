@@ -39,7 +39,7 @@ Client for scripts: `clients/python/xepay_rpc.py` (documentation in the file, ex
 - `getblockchaininfo`: chain state, active proof-of-work algorithm, retarget interval (2,400 blocks = 10 hours), activation heights, checkpoint count, `consensus_fingerprint` (genesis parameters) and `rules_fingerprint` (rule parameters).
 - `getblockcount`, `getbestblockhash`, `getdifficulty`, `getchaintips`.
 - `getnetworkhashrate [nblocks] [height]`: estimated hash rate of the network, `work / seconds` over the last `nblocks` blocks (default 120; `0` = since the last difficulty change), ending at `height` (default: the tip). Returns `hashrate` (hashes per second), `hashrate_text`, `blocks`, `seconds`, `work`, `from_height`, `to_height`. A window with no time span (or only the genesis block) gives 0. Code: `chain/src/hashrate.rs`.
-- `getblockhash <height>`, `getblock <hash>`, `getblockheader <hash>`.
+- `getblockhash <height>`, `getblock <hash> [verbosity]`, `getblockheader <hash>`. `getblock` shows a block in hex, not as raw text: verbosity 0 is the whole block as one hex string (the node's own serialization, the bytes of the block files), 1 has the transaction ids, 2 (the default) has every transaction with `hex`, `size` and the byte fields (`public_key`, `signature`, `next_auth_hash`) and the text fields (`note_hex`, `output_script_hex`, `genesis_output_script_hex`) as hex, and 3 adds the same text fields as readable text. It also gives `confirmations`, `height`, `size`, `nextblockhash`, the header roots (`state_root`, `transaction_root`, `receipt_root`, `uncles_hash`) and `uncle_hashes`.
 - `getgenesishash`, `getgenesis`.
 - `getrawtransaction <txid>`, `decoderawtransaction <txid>`.
 - `verifychain`: verify the whole chain.

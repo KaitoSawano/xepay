@@ -144,8 +144,8 @@ Hash of the block at that height.
 \fBgetblockheader\fR \fIhash\fR
 Header of the block with that hash.
 .TP
-\fBgetblock\fR \fIhash\fR
-The block with that hash.
+\fBgetblock\fR \fIhash\fR [\fIverbosity\fR]
+The block with that hash. Verbosity 0 is the block as one hex string, 1 lists the transaction ids, 2 (the default) shows every transaction with its fields in hex, 3 adds the text fields as readable text.
 .TP
 .B getcheckpoints
 List the active checkpoints.

@@ -303,6 +303,34 @@ pub fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<
     Ok(())
 }
 
+/// The file name of `path`, which binds a sealed file to its place (see `seal::seal_file`).
+fn sealed_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// Like `write_atomic`, and the content is sealed when the data directory has a key
+/// (`crate::seal`). Use it for the files that only the node reads.
+pub fn write_sealed(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    let bytes = crate::seal::seal_file(&sealed_name(path), data.to_vec())
+        .map_err(std::io::Error::other)?;
+    write_atomic(path, &bytes, private)
+}
+
+/// Read a file that `write_sealed` wrote. A plain file (written by an earlier release) is
+/// returned as it is.
+pub fn read_sealed(path: &Path) -> std::io::Result<Vec<u8>> {
+    let bytes = std::fs::read(path)?;
+    crate::seal::open_file(&sealed_name(path), bytes).map_err(std::io::Error::other)
+}
+
+/// `read_sealed`, as text.
+pub fn read_sealed_string(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(read_sealed(path)?)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 pub fn append_debug_log(line: &str) {
     let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _ = ensure_dirs();

@@ -9,6 +9,7 @@ This page explains what to back up, how to restore it, and what to do when somet
 | `wallet.dat` | **Yes, always** | It holds your keys. Without it your coins are lost for ever. |
 | Your passphrase | **Yes**, in a safe place (not next to the wallet) | Without it an encrypted `wallet.dat` cannot be opened. |
 | `xepay.conf` | Optional | Easy to recreate; may hold `rpcpassword`, so keep it private. |
+| `data.key` | **Yes**, together with the data you keep | The key that opens the sealed files of the data directory (see "Sealed data" below). Without it the sealed data cannot be read and the chain has to be synced again. It does not open the wallet. |
 | `blocks/`, `chainstate/`, `undo/` | No | The network has the blocks. Delete them and let the node download them again (or run `-reindex`). |
 | `blocks/index.<engine>`, `chainstate/state_db.<engine>`, `*.engine`, `*.lock` | No | The old index or state that a build moved aside when it found data of another storage engine (for example `index.rusty-leveldb`), and the marker and lock files of the store (`docs/STORAGE_ENGINES.md`). The old folders may be deleted once the node runs. |
 | `peers.json`, `mempool.json`, `anchors.dat`, `banlist.json`, `chainstate/reorg.journal` | No | Peer lists, pending transactions and a journal that the node recreates. Do not copy a `reorg.journal` to another machine. |
@@ -83,6 +84,17 @@ xepay importprivkey "<secret>"
 
 Do this on a machine you trust. The key is printed and passed as a command argument, so it can stay in your shell history; clear the history afterwards.
 
+## Sealed data
+
+The node writes what it keeps in the data directory as AES-256-GCM ciphertext, so that opening a file shows only noise: the block files, the values of the block index, the state database and the address index, the undo files, the reorg journal, the state snapshot, `mempool.json`, `banlist.json` and `anchors.dat`. The key is `data.key`, 32 random bytes made at the first start (mode 0600).
+
+- **It is not a passphrase.** The node has to start without anyone typing one, so the key sits next to the data. It hides the data from a casual look and from tools that scan files. Someone who copies the whole folder, `data.key` included, can read it. The wallet is different: `wallet.dat` is sealed with the passphrase of its owner (`docs/WALLET.md`).
+- **Keys of the databases stay readable** (block hashes, heights, addresses): the databases order and scan them. Their values are sealed.
+- **Not sealed:** `xepay.conf` (you edit it), `debug.log`, `.cookie` (clients read it), `xepayd.pid` and the snapshot files that `createsnapshot` makes to share (they are meant to be read by other nodes).
+- **An existing data directory** keeps its chain data as it is, because one store cannot hold sealed and plain records. Its small files are sealed from the first start. To seal the chain data as well: stop the node, move `blocks/`, `chainstate/`, `state_db/` and `undo/` away (keep `wallet.dat` and `data.key`), start the node and let it sync again. The node then seals the new chain data by itself.
+- **Do not delete `data.key`** while the folder holds sealed data. Start again with an empty `blocks/`, `chainstate/`, `state_db/` and `undo/` and sync if it is lost.
+- **No way back to an older build:** a build before this one cannot read the sealed undo files and small files. Going back means moving the chain data away and syncing again, with the old build.
+
 ## 5. The node does not start or the chain looks wrong
 
 | Problem | What to do |
@@ -90,6 +102,7 @@ Do this on a machine you trust. The key is printed and passed as a command argum
 | The node stopped badly (power loss, crash, even in the middle of a chain reorganization) | Just start it again. It checks its state at start, finishes or undoes an interrupted reorganization from its journal and recovers. |
 | "state tip/root mismatch" or another state root error | Start once with `xepayd -reindex`. It rebuilds the state from the stored blocks. |
 | The blocks are damaged | Stop the node, move `blocks/`, `chainstate/` and `undo/` away (keep `wallet.dat`), start the node and let it sync again. |
+| "sealed data does not open: wrong or missing data.key" | The key does not belong to this data. Put the right `data.key` back. If it is lost, stop the node, move `blocks/`, `chainstate/`, `state_db/` and `undo/` away (keep `wallet.dat`), remove `data.key` and sync again. |
 | "consensus failure: the genesis block on disk ... does not match the expected genesis hash" | The data directory belongs to another network or an old version (version 0.2.0 has new genesis blocks, so the block data of an earlier build cannot be used; `-reindex` does not help). Use the right network flag, or move `blocks/`, `chainstate/`, `undo/`, `peers.json` and `mempool.json` away and keep `wallet.dat`. The `rm -rf` command printed in the message removes the WHOLE data directory including `wallet.dat`: back the wallet up first. |
 | `wallet.dat` is lost and there is no backup | The coins cannot be recovered. This is why the backup comes first. |
 | The wallet will not unlock | Check the passphrase (keyboard layout, spaces). It cannot be reset: the passphrase is the only key. |

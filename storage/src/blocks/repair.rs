@@ -169,6 +169,15 @@ fn scan_file(
                 name, offset
             )));
         }
+        let payload = match crate::seal::unseal_chain(super::block_store::BLOCK_AAD, payload) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(Some(format!(
+                    "{}: the record at offset {} cannot be opened: {}",
+                    name, offset, e
+                )));
+            }
+        };
         match Block::from_bincode(&payload) {
             Ok(block) => out.push(Record {
                 hash: block.hash.clone(),

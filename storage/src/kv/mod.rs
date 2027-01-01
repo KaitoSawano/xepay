@@ -295,7 +295,42 @@ fn check_marker(dir: &Path) -> Result<(), String> {
     ))
 }
 
+/// What a value is bound to when the databases are sealed (`crate::seal`): the name of the
+/// database and the key, so that a value cannot be moved to another key or another database.
+fn value_aad(db: &Path, key: &[u8]) -> Vec<u8> {
+    let mut aad = b"kv|".to_vec();
+    if let Some(name) = db.file_name() {
+        aad.extend_from_slice(name.to_string_lossy().as_bytes());
+    }
+    aad.push(b'|');
+    aad.extend_from_slice(key);
+    aad
+}
+
 impl KvDb {
+    /// The batch with every value sealed (only when chain sealing is on).
+    fn sealed_batch(&self, batch: KvBatch) -> Result<KvBatch, String> {
+        if !crate::seal::chain_sealed() {
+            return Ok(batch);
+        }
+        let mut out = KvBatch::new();
+        for op in batch.ops {
+            match op {
+                BatchOp::Put(key, value) => {
+                    let sealed = crate::seal::seal_chain(&value_aad(&self.path, &key), value)?;
+                    out.ops.push(BatchOp::Put(key, sealed));
+                }
+                BatchOp::Delete(key) => out.ops.push(BatchOp::Delete(key)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Open the value of `key` that the engine returned.
+    fn open_value(&self, key: &[u8], value: Vec<u8>) -> Result<Vec<u8>, String> {
+        crate::seal::unseal_chain(&value_aad(&self.path, key), value)
+    }
+
     /// Open the store in `path`, creating it when it does not exist.
     pub fn open(path: &Path) -> Result<Self, String> {
         check_marker(path)?;
@@ -333,7 +368,10 @@ impl KvDb {
 
     /// The value of `key`, `None` when it is absent. A read that fails is an `Err`.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        self.engine.get(key)
+        match self.engine.get(key)? {
+            Some(value) => Ok(Some(self.open_value(key, value)?)),
+            None => Ok(None),
+        }
     }
 
     /// Write one value. Durable after the next `flush` (or any synced `write`).
@@ -355,6 +393,7 @@ impl KvDb {
         if let Some(why) = batch.refusal() {
             return Err(why);
         }
+        let batch = self.sealed_batch(batch)?;
         self.engine.write(&batch, sync)?;
         if sync {
             self.sync_files()?;
@@ -370,7 +409,13 @@ impl KvDb {
 
     /// Every entry, in key order.
     pub fn entries(&mut self) -> Result<KvEntries, String> {
-        self.engine.entries()
+        let entries = self.engine.entries()?;
+        let mut out = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            let value = self.open_value(&key, value)?;
+            out.push((key, value));
+        }
+        Ok(out)
     }
 
     /// Up to `limit` entries whose key starts with `prefix`, in key order, beginning at the first
@@ -387,7 +432,13 @@ impl KvDb {
         }
         // A start below the prefix would return keys that do not belong to it.
         let start = if start < prefix { prefix } else { start };
-        self.engine.scan(prefix, start, limit)
+        let found = self.engine.scan(prefix, start, limit)?;
+        let mut out = Vec::with_capacity(found.len());
+        for (key, value) in found {
+            let value = self.open_value(&key, value)?;
+            out.push((key, value));
+        }
+        Ok(out)
     }
 
     /// Every key, in key order.

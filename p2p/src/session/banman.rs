@@ -133,7 +133,7 @@ impl BanMan {
         let path = banlist_path();
         let json = serde_json::to_string_pretty(&self.banlist).map_err(std::io::Error::other)?;
         // Atomic: a crash during the write must never leave a truncated ban list.
-        datadir::write_atomic(&path, json.as_bytes(), false)
+        datadir::write_sealed(&path, json.as_bytes(), false)
     }
 
     /// Return a list of active bans for the RPC layer.
@@ -149,7 +149,7 @@ impl BanMan {
 
 fn load_banlist() -> Option<BanList> {
     let path = banlist_path();
-    let data = std::fs::read_to_string(&path).ok()?;
+    let data = datadir::read_sealed_string(&path).ok()?;
     serde_json::from_str(&data).ok()
 }
 

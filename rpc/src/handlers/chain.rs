@@ -7,6 +7,7 @@
 use crate::blockchain;
 use crate::consensus;
 use crate::pow;
+use crate::rpc::render;
 use crate::rpc::{to_aldian, to_coin, RpcHandler, RpcRequest, RpcResponse};
 use crate::validation;
 use crate::wallet::Wallet;
@@ -93,41 +94,38 @@ impl RpcHandler {
         RpcResponse::ok(json!(chain.chain[height as usize].hash))
     }
 
+    /// `getblock <hash> [verbosity]`: 0 is the block as one hex string, 1 has the transaction ids,
+    /// 2 (the default) has the transactions with every field in hex, 3 adds the text fields as
+    /// text (see `rpc/src/render.rs`).
     pub(in crate::rpc) fn m_getblock(&self, req: &RpcRequest) -> RpcResponse {
         let hash = match req.params.first().and_then(|v| v.as_str()) {
             Some(h) => h,
             None => return RpcResponse::err("getblock requires a hash"),
+        };
+        let verbosity = match crate::rpc::optional_u64_param(req.params.get(1), "verbosity") {
+            Ok(Some(v)) if v <= render::MAX_BLOCK_VERBOSITY => v,
+            Ok(None) => render::DEFAULT_BLOCK_VERBOSITY,
+            Ok(Some(_)) | Err(_) => {
+                return RpcResponse::err("verbosity must be 0, 1, 2 or 3");
+            }
         };
         let chain = self.state.chain.blocking_read();
         let block = match chain.block_by_hash(hash) {
             Some(b) => b,
             None => return RpcResponse::err("block not found"),
         };
-        RpcResponse::ok(json!({
-            "nversion": block.nversion,
-            "index": block.index,
-            "hash": block.hash,
-            "previous_hash": block.previous_hash,
-            "merkle_root": block.merkle_root,
-            "timestamp": block.timestamp,
-            "mined_at": block.mined_at,
-            "mined_for": block.mined_for,
-            "nonce": block.nonce,
-            "nbits": block.nbits,
-            "reward_xepc": to_coin(block.reward),
-            "reward_ald": to_aldian(block.reward),
-            "subsidy_xepc": to_coin(block.subsidy),
-            "subsidy_ald": to_aldian(block.subsidy),
-            "total_fees_xepc": to_coin(block.total_fees),
-            "total_fees_ald": to_aldian(block.total_fees),
-            "coinbase_txid": block.coinbase_txid,
-            "blockchain_size": block.blockchain_size,
-            "genesis_output_script": block.genesis_output_script,
-            "miner_pubkey": block.miner_pubkey,
-            "miner_signature": block.miner_signature,
-            "chainwork": block.chainwork.to_string(),
-            "transactions": block.transactions,
-        }))
+        if verbosity == 0 {
+            return match render::block_hex(block) {
+                Ok(hex) => RpcResponse::ok(json!(hex)),
+                Err(e) => RpcResponse::err(&e),
+            };
+        }
+        let next = usize::try_from(block.index)
+            .ok()
+            .and_then(|i| i.checked_add(1))
+            .and_then(|i| chain.chain.get(i))
+            .map(|b| b.hash.as_str());
+        RpcResponse::ok(render::block_json(block, chain.height(), next, verbosity))
     }
 
     pub(in crate::rpc) fn m_getblockheader(&self, req: &RpcRequest) -> RpcResponse {
@@ -292,9 +290,14 @@ impl RpcHandler {
                 "coinbase_txid": g.coinbase_txid,
                 "blockchain_size": g.blockchain_size,
                 "genesis_output_script": g.genesis_output_script,
+                "genesis_output_script_hex": render::text_hex(&g.genesis_output_script),
                 "network": self.state.network.name(),
                 "consensus_fingerprint": self.state.fingerprint(),
-                "transactions": g.transactions,
+                "transactions": g
+                    .transactions
+                    .iter()
+                    .map(|t| render::tx_json(t, true))
+                    .collect::<Vec<Value>>(),
                 "chainwork": g.chainwork.to_string(),
             })),
             None => RpcResponse::err("chain is empty"),

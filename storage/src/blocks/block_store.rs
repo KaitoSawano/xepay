@@ -22,6 +22,9 @@ use crate::block::Block;
 use crate::consensus::spec;
 use crate::storage::block_index::{is_lock_error, BlockIndex, BlockIndexEntry, BlockStatus};
 
+/// What a block record is bound to when the data directory is sealed (`crate::seal`).
+pub const BLOCK_AAD: &[u8] = b"xepay-block-record";
+
 /// Maximum size of a single block file before rolling over to a new one.
 /// Mirrors the 128 MiB used by reference node implementations.
 pub const MAX_BLOCKFILE_SIZE: u64 = 128 * 1024 * 1024;
@@ -154,6 +157,9 @@ impl BlockStore {
 
         let magic = spec::current_network().magic();
         let encoded = bincode::serialize(block).map_err(|e| e.to_string())?;
+        // With a sealed data directory the record holds the sealed block (`crate::seal`); the
+        // size field and the roll-over of the files count the sealed bytes.
+        let encoded = crate::seal::seal_chain(BLOCK_AAD, encoded)?;
         let size = u32::try_from(encoded.len())
             .map_err(|_| format!("block {} is too large to store", block.hash))?;
 
@@ -342,6 +348,12 @@ impl BlockStore {
 
         let mut payload = vec![0u8; size];
         file.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        let payload = crate::seal::unseal_chain(BLOCK_AAD, payload).map_err(|e| {
+            format!(
+                "block {} cannot be read: record at blk{:05}.dat:{}: {}",
+                hash, entry.file_number, entry.offset, e
+            )
+        })?;
 
         let block: Block = Block::from_bincode(&payload)?;
 

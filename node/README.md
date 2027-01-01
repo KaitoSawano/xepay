@@ -16,6 +16,7 @@ The data directory layout is in `datadir.rs`; the options of the configuration f
 | `log.rs` | Leveled, structured logging for the node. |
 | `metrics.rs` | Node metrics |
 | `mod.rs` | Node plumbing |
+| `seal.rs` | Sealing of the data directory: the key `data.key`, the sealed files, the sealed block records and database values. |
 | `segv_trace.rs` | Names the code that was running when the process hit a stack overflow or another fatal memory fault (SIGSEGV / SIGBUS). |
 | `threads.rs` | Stack sizes of the threads that do the heavy work. |
 | `trace.rs` | Step trace for finding where the node dies. |

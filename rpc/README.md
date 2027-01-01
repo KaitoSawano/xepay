@@ -12,6 +12,7 @@ The Python client in `clients/` and the command list in `man/src/xepay.1` must f
 |---|---|
 | `auth.rs` | RPC login with `rpcuser` / `rpcpassword` (HTTP Basic authentication), next to the cookie file. |
 | `rpc.rs` | The JSON-RPC server and its methods. |
+| `render.rs` | How `getblock` shows a block and its transactions: hex, not raw text. |
 | `handlers/addrindex.rs` | The address index: `getaddresstxs` |
 | `handlers/chain.rs` | Reading the chain |
 | `handlers/checkpoints.rs` | Checkpoints |

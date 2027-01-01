@@ -29,7 +29,7 @@ pub struct Anchor {
 /// exist or cannot be parsed.
 pub fn load_anchors() -> Vec<Anchor> {
     let path = anchors_path();
-    let data = match std::fs::read_to_string(&path) {
+    let data = match datadir::read_sealed_string(&path) {
         Ok(d) => d,
         Err(_) => return Vec::new(),
     };
@@ -50,7 +50,7 @@ pub fn save_anchors(anchors: &[Anchor]) -> std::io::Result<()> {
     let path = anchors_path();
     let capped: Vec<&Anchor> = anchors.iter().take(MAX_BLOCK_RELAY_ONLY_ANCHORS).collect();
     let json = serde_json::to_string_pretty(&capped).map_err(std::io::Error::other)?;
-    datadir::write_atomic(&path, json.as_bytes(), false)
+    datadir::write_sealed(&path, json.as_bytes(), false)
 }
 
 /// Delete the anchors file. Reference implementations delete anchors.dat after

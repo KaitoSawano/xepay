@@ -49,6 +49,7 @@ mod reorg_recovery_test;
 mod rpc_auth_test;
 mod rpc_hardening_test;
 mod rpc_params_test;
+mod rpc_render_test;
 mod rule_era_test;
 mod security_hardening_test;
 mod sendtoaddress_test;

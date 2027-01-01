@@ -109,3 +109,54 @@ pub fn aes_decrypt_bytes(
         .decrypt(nonce, ciphertext)
         .map_err(|e| format!("decryption failed: {}", e))
 }
+
+/// Like `aes_encrypt_bytes`, with associated data: the data is not stored, but the ciphertext
+/// only opens with the same data, so a ciphertext cannot be moved to another place.
+pub fn aes_encrypt_aad(
+    key: &[u8; 32],
+    nonce_bytes: &[u8],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, String> {
+    use aes_gcm::aead::Payload;
+    if nonce_bytes.len() != 12 {
+        return Err("nonce must be exactly 12 bytes".to_string());
+    }
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let nonce = Nonce::from_slice(nonce_bytes);
+    cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|e| format!("encryption failed: {}", e))
+}
+
+/// Open a ciphertext made by `aes_encrypt_aad`. Other associated data, a wrong key or a changed
+/// byte is an error.
+pub fn aes_decrypt_aad(
+    key: &[u8; 32],
+    nonce_bytes: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, String> {
+    use aes_gcm::aead::Payload;
+    if nonce_bytes.len() != 12 {
+        return Err("nonce must be exactly 12 bytes".to_string());
+    }
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let nonce = Nonce::from_slice(nonce_bytes);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|e| format!("decryption failed: {}", e))
+}
+

@@ -25,6 +25,7 @@ If you discover a security vulnerability in XEPAY CHAIN, please do not open a pu
 | A peer that connects and never reads (freezing the node) | non-blocking writes, a 16 MiB queue limit per peer and a 60 second no-progress disconnect |
 | Many idle connections slowing every peer | an idle connection is polled for 2 ms per pass |
 | Crash in the middle of a reorganization | a journal written before the chain is changed (`chainstate/reorg.journal`); the next start finishes or undoes the reorganization |
+| Reading the data directory (a copy of the folder, a scan of the files) | The data directory is sealed with AES-256-GCM under `data.key`; `wallet.dat` is sealed as a whole under the passphrase of its owner. `data.key` sits next to the data (no passphrase, so that the node starts alone): it hides the data from a casual look, not from someone who copies the whole folder (`docs/BACKUP_AND_RECOVERY.md`) |
 | Wiping the wallet through the backup command | `backupwallet` creates a new file (`create_new`, mode 0600) and refuses an existing destination |
 | Spam | fee market, relay fee floor, mempool caps, per-peer message rate limits |
 | Mempool overdraft (queueing more transfers than the balance can pay) | the mempool counts the amount + fee of a sender's pending transactions together with each new one; the wallet picks a source address by its spendable balance |

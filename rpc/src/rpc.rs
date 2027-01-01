@@ -6,6 +6,8 @@
 
 #[path = "auth.rs"]
 pub mod auth;
+#[path = "render.rs"]
+pub mod render;
 
 use self::handlers::checkpoints::m_getcheckpoints;
 use self::handlers::wallet::{

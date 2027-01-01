@@ -50,6 +50,6 @@ pub mod wallet;
 // Flat paths, as before the files were sorted into folders.
 pub use chain::{block, blockchain, hashrate, pow, transaction, txpool, validation};
 pub use keys::ed25519;
-pub use node::{config, datadir, utils};
+pub use node::{config, datadir, seal, utils};
 pub use rpc::auth as rpc_auth;
 pub use xepay_crypto::{base58, bech32};
