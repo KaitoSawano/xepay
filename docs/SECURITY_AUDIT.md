@@ -279,6 +279,17 @@ checked arithmetic in the mempool and the overlay. Reorganization: `switch_branc
   No caller outside the tests; do not use them for new code.
 - E050 (a block too far ahead of the clock) uses the local clock, also when the chain is checked at start. A clock set far back
   can make a node refuse its own newest blocks until the clock is right.
+- `Blockchain::circulating_supply` adds up the subsidy of every block (O(chain)), and `validate_block` calls it once for each block.
+  When a node downloads a long chain, the total work grows with the square of the chain length (two million blocks: about
+  2 x 10^12 additions). The result is correct. A running total kept next to `chain.chain` would fix it, but `chain.chain` is a
+  public `Vec` that the sync, mining and reorganization code push to and truncate in many places, so the change needs a compiler and
+  the reorganization tests.
+- The queue of transactions with a later nonce (`queue_transaction`) can check only what does not depend on the missing
+  transactions. The key of a later nonce cannot be tied to the address until the earlier ones are known, so a transaction with a
+  valid format and signature from a random key, for any sender address, is queued. Up to `MAX_QUEUED_TXS_PER_SENDER` (16) per sender and
+  `MAX_QUEUED_TXS` (1,024) in all, for 3 hours each, can be taken by such entries; a real sender then gets "the transaction queue is
+  full" for a later nonce. The entries are dropped when their turn comes (the key does not match). It costs nothing to fill, and nothing
+  else is affected (the mempool and the blocks are not); a balance check would not help, because the balances of other addresses are public.
 - `pow.rs` and the Xephash engine were read: `nbits_to_target` cannot index out of range, a zero target is never met, `epoch_seed` is bounded by `MAX_EPOCH` (1,000,000), the engine keeps two epoch caches and builds a missing one outside its lock. A node that verifies headers or blocks of many different epochs would build a cache each time; #21 and #23 keep that to the current epoch. `asert.rs` is not active (`MAIN_ASERT` and `TEST_ASERT` are `None`) and was not read in depth.
 - Not compiled and not fuzzed by the auditor. Fixes 19 to 24, 26, 28, 29, 30, 31 and 32 to 37 have no Rust test (25 and 27 have one; 29 has a source test in Python) for the paths in `sync.rs` and `network.rs`
   (they need a running chain or the async loop); `the_tip_of_a_refused_branch_is_remembered_and_the_memory_is_bounded` covers

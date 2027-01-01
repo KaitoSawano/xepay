@@ -1623,7 +1623,7 @@ impl Network {
             .unwrap_or(false);
         if !established && cmd != "version" && cmd != "verack" {
             if orphan_debug_enabled() {
-                println!("[p2p] '{}' from {} before the handshake: ignored", cmd, id);
+                println!("[p2p] {:?} from {} before the handshake: ignored", cmd, id);
             }
             return;
         }
