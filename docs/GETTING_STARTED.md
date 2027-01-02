@@ -59,7 +59,7 @@ new folder exists, so no data is hidden or moved. To choose any other place, use
 
     ./xepayd -regtest
 
-The node prints the network, the RPC and P2P addresses and the bootstrap list, then its log lines. With no
+The node prints the network, the RPC and P2P addresses and the bootstrap list, then `[node] Starting, please wait...` while it checks the genesis block and loads the chain (on a long chain this can take a few minutes), `[node] Chain loaded: height N`, and `[node] Ready: RPC on ..., P2P on ...` when it accepts connections. Then come its log lines. With no
 `bootstrap` and no reachable DNS seed it has no peers: set `addnode=` or `bootstrap=` in `xepay.conf`. Set
 `miningaddress=` in `xepay.conf` to the address that should receive the mining reward (the default is a
 placeholder). `./xepay stop` stops it.

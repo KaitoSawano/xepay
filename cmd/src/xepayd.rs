@@ -183,6 +183,10 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
         println!("[config] no configuration file, using the defaults");
     }
 
+    // The start checks the genesis block and loads the whole chain; on a long chain that takes a
+    // while, so the node says so before it goes quiet.
+    println!("[node] Starting, please wait... (checking the genesis block and loading the chain; on a long chain this can take a few minutes)");
+
     let _ = Block::genesis();
 
     // The data directory is sealed (docs/WALLET.md has the wallet, docs/SECURITY.md the rest): the
@@ -190,17 +194,11 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
     // start: plain data must never be written next to sealed data.
     match xepay::seal::init(&xepay::datadir::datadir()) {
         Ok(status) => {
+            // Only the one-time news is printed: a new key that must be kept. Whether old chain
+            // data stays readable is in docs/BACKUP_AND_RECOVERY.md ("Sealed data"), not a line at
+            // every start.
             if status.new_key {
                 println!("[seal] data.key was created; keep it with the data directory");
-            }
-            if status.plain_chain_data {
-                println!(
-                    "[seal] the chain data of this folder is from an earlier release and stays \
-                     readable; the small files are sealed. To seal the chain data as well, stop \
-                     the node, move blocks, chainstate, state_db and undo away and sync again"
-                );
-            } else {
-                println!("[seal] the data directory is sealed");
             }
         }
         Err(e) => {
@@ -217,6 +215,8 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
             std::process::exit(1);
         }
     };
+
+    println!("[node] Chain loaded: height {}", chain.read().await.height());
 
     // A PID file that is left behind means the last run did not end cleanly (killed, power
     // loss, crash). The state was already repaired while the chain was loaded; the last blocks
@@ -323,6 +323,11 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
     });
 
     install_signal_handlers(rpc_shutdown.clone(), is_daemon_child);
+
+    println!(
+        "[node] Ready: RPC on {}, P2P on {}",
+        config.rpc_addr, config.listen_addr
+    );
 
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) || rpc_shutdown.load(Ordering::SeqCst) {

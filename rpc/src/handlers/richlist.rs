@@ -14,8 +14,8 @@ use std::sync::Mutex;
 static LAST: Mutex<Option<(String, usize, Value)>> = Mutex::new(None);
 
 impl RpcHandler {
-    /// `getrichlist [limit]`: the accounts with the most coins, largest first (`limit` 1 to 500,
-    /// default 100), and for each one where its coins came from: mined, received, sent, and what
+    /// `getrichlist [limit]`: the accounts with the most coins, largest first (`limit` 1 to 50,
+    /// default 50), and for each one where its coins came from: mined, received, sent, and what
     /// the chain does not explain (`unexplained_aldian`, 0 for every account the rules made).
     pub(in crate::rpc) fn m_getrichlist(&self, req: &RpcRequest) -> RpcResponse {
         let limit = match optional_u64_param(req.params.first(), "limit") {

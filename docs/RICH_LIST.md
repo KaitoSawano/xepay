@@ -12,7 +12,7 @@ does not need `-addrindex`.
 ## What is listed
 
 Every account whose coins (spendable plus immature rewards) are more than zero. Accounts with equal
-coins are ordered by address. `limit` is 1 to 500 (default 100). The pseudo-account `GENESIS` is
+coins are ordered by address. `limit` is 1 to 50 (default 50). The pseudo-account `GENESIS` is
 listed like any other; its `nonce` field is not a transaction counter but the height of the chain, which the node keeps there.
 
 `total` is the spendable coins plus the immature ones at the tip. A block reward is immature until

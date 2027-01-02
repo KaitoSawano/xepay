@@ -92,6 +92,7 @@ The node writes what it keeps in the data directory as AES-256-GCM ciphertext, s
 - **Keys of the databases stay readable** (block hashes, heights, addresses): the databases order and scan them. Their values are sealed.
 - **Not sealed:** `xepay.conf` (you edit it), `debug.log`, `.cookie` (clients read it), `xepayd.pid` and the snapshot files that `createsnapshot` makes to share (they are meant to be read by other nodes).
 - **An existing data directory** keeps its chain data as it is, because one store cannot hold sealed and plain records. Its small files are sealed from the first start. To seal the chain data as well: stop the node, move `blocks/`, `chainstate/`, `state_db/` and `undo/` away (keep `wallet.dat` and `data.key`), start the node and let it sync again. The node then seals the new chain data by itself.
+- **The start prints one line only when it creates `data.key`** (the first start). It does not repeat that the folder is sealed or that old chain data is still readable; the folder state is the one described above.
 - **Do not delete `data.key`** while the folder holds sealed data. Start again with an empty `blocks/`, `chainstate/`, `state_db/` and `undo/` and sync if it is lost.
 - **No way back to an older build:** a build before this one cannot read the sealed undo files and small files. Going back means moving the chain data away and syncing again, with the old build.
 

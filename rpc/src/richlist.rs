@@ -31,9 +31,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
 /// Rows in an answer when the caller names no limit.
-pub const DEFAULT_LIMIT: usize = 100;
+pub const DEFAULT_LIMIT: usize = 50;
 /// The most rows one answer holds.
-pub const MAX_LIMIT: usize = 500;
+pub const MAX_LIMIT: usize = 50;
 
 /// What the chain says about one address.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
