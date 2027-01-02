@@ -34,6 +34,14 @@ newest, each `key_hash` must equal the `next_key_hash` of the entry before it; t
 the hash that the address itself was derived from. A client can check that without trusting more
 than the node's answer (`getaccountproof` gives the current `next_key_hash` with a proof).
 
+Formula of the check (`entries` of role `sender` for one address, oldest first, `e_1 ... e_m`):
+
+```text
+e_1.key_hash      == the 20-byte hash inside the address            # key number 0
+e_(i+1).key_hash  == e_i.next_key_hash          for i = 1 .. m-1     # the key chain has no gap and no fork
+next_key_hash of e_m  == the value of getaccountproof (the current auth hash of the account)
+```
+
 ## How it works
 
 * A second key-value store in `<datadir>/addrindex` (same engine as the rest, fjall or redb).
@@ -45,6 +53,9 @@ than the node's answer (`getaccountproof` gives the current `next_key_hash` with
   blocks per pass, so the first build on a long chain happens in the background while the node
   works. `getaddresstxs` says `"synced": false` until the index has caught up.
 * Every block's record lists the keys it added, so a block can be taken out without the block.
+* The key of one entry is `"a" || address || 0x00 || (NOT height, 8 bytes big-endian) || position (4 bytes big-endian) || role`.
+  The bitwise inverse `NOT height = 2^64 - 1 - height` makes a larger height sort first, which gives newest-first
+  without sorting in memory.
 * Keys hold the inverse of the height, so a scan in key order is newest-first and a page costs only
   what it returns (`KvDb::scan`).
 * A node that runs without `-addrindex` for a while leaves the index as it was; the next start with

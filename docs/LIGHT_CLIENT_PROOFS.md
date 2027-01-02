@@ -48,6 +48,37 @@ Answer (JSON):
 `proof.rs` (Rust) and `xepay_proof.py` (Python, standard library only) both do this. The node also runs the check on its
 own answer before it sends it.
 
+## Verification as pseudocode
+
+`verify(root, key, proof)` of `storage/src/accounts/proof.rs` (the Python verifier does the same).
+`key = SHA3-256(address text)` is read as 64 nibbles; `proof[0]` is the root node.
+
+```text
+expected = root ;  pos = 0                                  # pos = nibbles of the key used so far
+if proof is empty:  return absent  if root == empty_root  else error
+for i, node in proof:
+    if SHA3-256(node) != expected:          error           # every node is the one its parent points to
+    case the RLP list of node has
+      2 items (path, item):                                  # leaf or extension
+          (is_leaf, nibbles) = decode_hex_prefix(path)
+          matches = key[pos .. pos+|nibbles|] == nibbles
+          if is_leaf:   must be the last node
+                        return value_hash = item   if matches and pos + |nibbles| == 64   else absent
+          else:         if not matches: must be the last node, return absent
+                        if last: error
+                        pos += |nibbles| ;  expected = item   # 32-byte hash of the child
+      17 items (16 children, value):                         # branch
+          child = node[ key[pos] ]
+          if child is empty: must be the last node, return absent
+          if last: error
+          expected = child ;  pos += 1
+error "the proof ends before the path does"
+```
+
+A present account is accepted only when `value_hash == SHA3-256(account_rlp)`, and the root is the
+`state_root` of a header with valid proof of work. Proofs have at most `64 + 1` nodes, so checking one
+costs about 65 hashes.
+
 ## The trie
 
 `docs/ARCHITECTURE.md` and `storage/src/accounts/trie.rs`: hexary Merkle Patricia trie, keys hashed

@@ -56,6 +56,33 @@ Topics: `save`, `mine`, or `all`. Off by default (`node/src/trace.rs`).
 | a reorganization was cut short | the journal finishes it or undoes it before the chain is read (`reorg_journal`) |
 | power loss | the same repair; the journal of the engine (fjall) or its copy-on-write commit (redb) protects the index and the state |
 
+### The decision at start, as pseudocode
+
+`recover_state` (`storage/src/mod.rs`). `tip` is the last block of the chain that was read from the block
+files, `st` is the tip marker that the state database stores (height, hash, root). Every rebuild
+replays the chain from genesis and verifies each declared state root on the way.
+
+```text
+if the state has no marker:
+      accept the state only if  state_root_now == tip.state_root   (and the state root is active)  -> write the marker
+      else rebuild
+if st.height == tip.height:
+      ok  if  st.hash == tip.hash  and  st.state_root == tip.state_root  and  state_root_now == st.state_root
+      else rebuild
+if st.height <  tip.height:                           # the state is behind: replay the missing blocks
+      the marker must name a block of this chain, its root must be the root that block commits to,
+      and state_root_now must equal it; otherwise rebuild
+      for each block above st.height:  connect it;  a failure -> rebuild
+if st.height == tip.height + 1:                       # the state is one block ahead: undo it
+      roll the last block back with its undo record; accept it only if the root then equals the tip's root
+else (any other distance):   rebuild
+```
+
+The invariant behind it: the state is trusted only when it can be tied, by a hash and by a state root,
+to a block of the chain on disk. The marker and the accounts are written in one synced write, so
+they are never apart; one block of difference is the only normal result of a crash, and it is
+undone, not rebuilt.
+
 ## What is added in this change
 
 * **Unclean shutdown is noticed.** The PID file (`xepayd.pid`) is removed only at a clean shutdown. If

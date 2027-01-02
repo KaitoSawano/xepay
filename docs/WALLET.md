@@ -37,4 +37,25 @@ key chain of one seed is the only derivation scheme.
 - Passing the password on the command line can leave it in your shell history and in the process list. Clear the history, or call the RPC from a script that reads the password from a protected place.
 - Anyone who has root on the machine can read an unlocked wallet from memory; encryption protects a copy or a backup of the file, not a compromised server.
 
+### How it works (formulas)
+
+```text
+master        = 32 random bytes per address                              # never leaves the wallet unencrypted
+pk_i          = public key of  Ed25519(seed_i),   seed_i = SHA3-256("XEPAY_KDF_V1" || master || [0x01] || be8(i))
+address       = Base58Check / Bech32 of  first 20 bytes of SHA3-256( pk_0 || "addr" )
+next tx       : key number = nonce of the account   ->   sign with seed_nonce, announce the hash of pk_{nonce+1}
+
+key           = PBKDF2-HMAC-SHA256( password, salt, 600,000 iterations, 32 bytes )      # salt >= 16 bytes
+sealed file   = "XEPAYWL" 0x01  ||  salt(16)  ||  nonce(12)  ||  AES-256-GCM( key, nonce, wallet JSON )
+                                                       # the ciphertext ends with the 16-byte GCM tag
+open          : derive key from the password and the stored salt, decrypt, check the tag;
+                a wrong password or a changed byte fails the tag check and nothing is returned
+every save    : a fresh random salt and nonce, so two saves of the same wallet never look alike
+```
+
+Cost: one key derivation is 600,000 HMAC-SHA256 rounds (a fraction of a second), paid on every unlock
+and every save of an encrypted wallet. A wrong guess of a password costs an attacker the same, which is
+what makes guessing slow. The strength of the password is the limit: the encryption cannot be stronger
+than the password.
+
 **Important:** back up `wallet.dat`. If you lose it, your funds are lost forever.

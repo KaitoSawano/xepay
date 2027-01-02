@@ -89,6 +89,16 @@ threads shares its 48 bits between them (the client uses `t, t + T, t + 2T, ...`
 * at or below the share target: a share, answer `true`.
 * otherwise: error 23.
 
+Formulas (`stratum/src/server.rs`, `stratum/src/vardiff.rs`, `stratum/src/target.rs`):
+
+```text
+nonce            = (extranonce << 48) | counter          # extranonce = number of the connection (16 bits), counter < 2^48
+share_target     = min( network_target << shift ,  pow_limit )          # shift is 0 .. 48; never harder than the network target
+share           <=>  result <= share_target
+block           <=>  result <= network_target                            # result = Xephash(height, seal_hash, nonce)
+P(share is a block) = (network_target + 1) / (share_target + 1)          # about 2^-shift while the limit is not reached
+```
+
 ### Error codes
 
 | Code | Meaning |
@@ -107,6 +117,18 @@ the proof-of-work limit and never harder than the network target. A new connecti
 Every 60 seconds the server compares the shares it received with one share every 10 seconds and moves
 the shift by the rounded base-2 logarithm of the ratio, at most 4 bits at a time (0 to 48). The
 previous target is still accepted for 15 seconds after a change, so shares in flight are not lost.
+
+Formula of the adjustment (`VarDiff::tick`, once per 60 s window; `shares` counts the accepted shares of the window):
+
+```text
+wanted = elapsed_seconds / 10                      # one share per 10 s
+got    = max(shares, 0.5)
+step   = clamp( round( log2(wanted / got) ), -4, +4 )
+shift' = clamp( shift + step, 0, 48 )              # more shares than wanted: a negative step, a harder share
+```
+
+Example: 60 s and 24 shares give `wanted = 6`, `got = 24`, `log2(0.25) = -2`, so the shift falls by 2 and the share
+target becomes 4 times harder. A new connection starts at `shift = 10`.
 
 ### Jobs
 

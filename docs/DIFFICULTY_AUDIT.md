@@ -69,6 +69,23 @@ Loss of hashrate right after a retarget (`python3 scripts/src/difficulty_sim.py`
 | 1 % | 4 | 41.7 days | 55.3 days |
 | 0.1 % | 5 | 416.7 days | 555 days |
 
+The table follows from a closed form. Let `f` be the share of the hashrate that is left (0 < f <= 1), `E_k` the total
+easing of the target after `k` windows (`E_0 = 1`), `W = 2,400` blocks and `T = 15` s:
+
+```text
+block time in window k+1   = T / (f * E_k)                           # the difficulty of the last window was eased E_k times
+duration of window k+1     = W * T / (f * E_k)  =  36,000 s / (f * E_k)
+ratio of that window       = duration / 36,000  =  1 / (f * E_k)
+E_(k+1)                    = E_k * min( 1 / (f * E_k),  4 )          # clamp: at most 4x per window
+back on schedule            when  f * E_k >= 0.8                       # block time within 25 % of 15 s
+time until then            = sum of the durations of windows 1 .. k
+```
+
+Example, `f = 0.1`: window 1 takes 36,000 / 0.1 = 360,000 s = 100 h, `E_1 = 4`; window 2 takes 36,000 / 0.4 =
+90,000 s = 25 h, `E_2 = 16`, and `f * E_2 = 1.6 >= 0.8`: 2 windows and 125 h = 5.2 days, as in the table.
+While the ratio is above 4 the chain eases by the maximum, so the number of windows grows with
+`log_4(1 / f)`: a hashrate 4 times lower needs one window, 16 times lower two, 64 times lower three.
+
 ## 4. Timestamps
 
 * A block must not be earlier than its parent (E032) and not more than 600 s ahead of the local

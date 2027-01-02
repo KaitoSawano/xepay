@@ -24,6 +24,22 @@ connection (and counts as a protocol error against the peer).
 Switch off with `XEPAY_V2TRANSPORT=off`. The counter `peers_encrypted` (`docs/OBSERVABILITY.md`) shows
 how many connections were upgraded.
 
+### Key schedule
+
+```text
+shared      = X25519(own_secret, peer_public)                  # 32 bytes, all-zero is refused
+okm         = HKDF-SHA256( salt = "xepay-transport-v1", ikm = shared,
+                           info = initiator_public || responder_public, length = 160 )
+k_i2r       = okm[  0.. 32]     k_r2i     = okm[ 32.. 64]      # AES-256-GCM keys, one per direction
+confirm_i2r = okm[ 64.. 96]     confirm_r2i = okm[ 96..128]    # first record of each direction
+session_id  = okm[128..160]
+record      = u16_le(len) || AES-256-GCM(key, nonce, aad = u16_le(len), plaintext)     # len = ciphertext + 16-byte tag; plaintext <= 16 KiB
+nonce       = 0x00000000 || u64_le(counter)        # the counter starts at 0 in each direction and only grows
+```
+
+The initiator sends with `k_i2r` and expects `confirm_r2i` first; the responder the other way round.
+A direction is closed before its counter could repeat a nonce (`MAX_RECORDS`).
+
 ### What it protects, and what not
 
 * It hides the traffic from a passive observer and detects tampering inside a connection.

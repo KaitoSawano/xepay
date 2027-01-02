@@ -23,6 +23,20 @@ a 7,200 s limit). Part 2 is a PROPOSAL: nothing in it is implemented or activate
 | T-3 | Info | Code hygiene | `median_time_past(chain)` | It reads the active chain only. It must not be used to validate a side branch or during a reorg. A median rule needs a branch view like `nbits_after_view`. | Part 2. |
 | T-4 | Info | Operational | E050 | The future limit depends on the local clock; two nodes can disagree for a few minutes. This cannot be removed from a rule of this kind. | Keep the clocks synchronised. |
 
+### The rules as formulas
+
+```text
+E032   timestamp(b) >= timestamp(parent(b))
+E050   timestamp(b) <= now + limit                    # limit = max_future_block_time_secs = 600 s, now = local clock
+stamp of a mined block = max( now, timestamp(parent) )
+
+future_verdict(ts, now, limit):                      # node policy, changes no block's validity
+    Current   if  ts <= now + limit
+    Wait      if  now + limit < ts <= now + limit + 7,200 s      # kept in the pool of at most 32 blocks
+    TooFar    otherwise                                          # E050, the peer is punished
+MTP(x) = median of the timestamps of the blocks x-10 .. x       # 11 blocks; used by the difficulty window only
+```
+
 ### The change (policy, not consensus)
 
 * `future_verdict(timestamp, now, limit)`: `Current` (inside the consensus limit), `Wait` (up to

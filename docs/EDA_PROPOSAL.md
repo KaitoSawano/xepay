@@ -57,6 +57,21 @@ block times later than the median of its 11 predecessors gets a target eased by 
   today; the bounded factor limits what withholding gains.
 * Needs: new rule, activation height, tests as for B.
 
+### The options as formulas (illustrations of the proposal; none of this is coded)
+
+`W` = blocks per window, `T` = 15 s, `f` = share of the hashrate that is left, `E_k` = total easing after `k` windows.
+
+```text
+A   duration of window k+1 = W * T / (f * E_k)            # with a 4x clamp per window, as today
+    time to recover        ~ proportional to W              # 2,400 -> 55.3 days,  600 -> 13.8 days,  240 -> 5.5 days  (f = 1 %)
+B   target(block) = min( target(parent) * 2^floor( (block.timestamp - parent.timestamp) / 12 h ),  pow_limit )
+                                                          # depends on the block's OWN timestamp
+C   gap    = parent.timestamp - MTP(parent)               # MTP over 11 blocks, known when the parent is connected
+    target(block) = min( target_by_window * 2^min( floor(gap / K), 2 ),  pow_limit )         # 2x per K, at most 4x in all
+```
+
+`K` and the factors are the "for example" numbers of the text above; nothing fixes them.
+
 ## 3. Comparison
 
 | | A: shorter window | B: time-based | C: from the parent |

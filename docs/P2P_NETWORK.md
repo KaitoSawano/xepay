@@ -16,6 +16,25 @@ When two nodes connect, they exchange `version` and `verack` messages to establi
 
 The user agent of the `version` message ends with a marker, `[net=<16 hex>,rules=<16 hex>]`. `net` is the start of the consensus (genesis) fingerprint. `rules` is the start of the fingerprint of the rules in force at the height the peer announces (`start_height`); an era of the rule schedule that has not activated at that height is not part of it, so nodes that do and do not ship a future era still agree until its height. A peer whose `net` differs is on another network and is refused; a peer whose `rules` differ from ours at its own height follows other consensus rules (it did not install the release that is active there, or runs a modified build) and is refused with a clear reason before it can desynchronize at the first block that is judged differently. The marker lives in the user agent because a node of an older release reads that field as free text but refuses extra bytes in the message; a peer without a well-formed marker is accepted (nothing to compare). The check is not a security boundary: anyone can leave the marker out. It only catches honest misconfiguration early. The marker does not change `PROTOCOL_VERSION`.
 
+Formulas of the framing and the handshake marker (`p2p/src/wire/framing.rs`, `p2p/src/session/handshake.rs`,
+`consensus/src/mod.rs`):
+
+```text
+frame     = magic(4) || command(12, padded with 0) || u32_le(length) || checksum(4) || payload
+checksum  = first 4 bytes of SHA3-256( SHA3-256(payload) )            # checked before the payload is parsed
+length    <= 32 MiB
+
+net_fp    = consensus fingerprint of the network (genesis level, never changes in a soft fork)
+rules_fp(height) = SHA3-256( "xepay-rules-in-force" | fingerprint(schedule eras with activation_height <= height)
+                             | STATE_ROOT_ACTIVATION | XEPHASH_ACTIVATION )
+user_agent = USER_AGENT ("/xepay:0.3.0/") + "[net=" + hex16(net_fp) + ",rules=" + hex16(rules_fp(start_height)) + "]"
+accept(peer) <=> peer has no well-formed marker
+                 or ( peer.net == hex16(net_fp)  and  peer.rules == hex16(rules_fp(peer.start_height)) )
+```
+
+`hex16` is the first 16 hex characters. Storage and policy settings are not part of `rules_fp`, so builds
+that differ only in those still connect.
+
 ## Anti-Eclipse Mechanisms
 
 1. **Anchors:** Persists up to 2 block-relay-only connections across restarts (`anchors.dat`).
@@ -44,6 +63,17 @@ rejected block or a transaction type that peers may not send. The points are kep
 So an honest node that trips a rate limit once is not thrown out, a node that sends two invalid blocks in a
 short time loses its place, and a stream of small offences adds up. The scores are in memory only and bounded
 (10,000 addresses). They are local behaviour: nothing on the wire and nothing in consensus changes.
+
+Formulas of the scoring (`p2p/src/session/peer_score.rs`):
+
+```text
+score(ip, now)  = max( 0,  stored_points(ip) - floor( seconds_since_update / 30 ) )
+on an offence   : stored_points += p        p = 10 (undecodable message), 20 (rate limit, oversized inv/getdata/notfound),
+                                                50 (invalid header, rejected block, forbidden message type)
+p >= 50         -> the connection ends
+score >= 100    -> the connection ends and the address is discouraged
+time to forgive  = 30 s * points            # 100 points fade in 3,000 s = 50 minutes
+```
 
 ## DNS seeds
 

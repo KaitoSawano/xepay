@@ -13,6 +13,19 @@ fixed number of blocks off the tip, whatever its work. Old, established chains r
 on the sheer cost of the work; a young chain with a small hashrate has neither, so a limit is the
 cheaper defence.
 
+## The rule as a formula
+
+```text
+depth(f, tip) = tip - f                                      # blocks taken off the active chain (f = fork point)
+allowed(f, tip) = ( f >= locked(tip) )                        # checkpoints, see CHECKPOINTS.md
+                  and ( D is None  or  depth(f, tip) <= D )   # the depth limit; D = None today
+```
+
+Example with `D = 2,400`: at tip 100,000 a branch forking at 97,600 (depth 2,400) may still win on work; one forking
+at 97,599 (depth 2,401) is refused, however much work it has.
+The limit does not look at the work of the branch: it refuses by depth alone.
+
+
 ## Today
 
 `MAX_REORG_DEPTH_MAIN`, `_TEST` and `_REGTEST` are all `None`: **no limit, the running rule**. The code path

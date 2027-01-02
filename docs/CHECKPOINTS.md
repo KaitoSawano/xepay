@@ -21,6 +21,22 @@ very old blocks.
 The genesis block is checkpoint 0 and is always enforced (`xepay getcheckpoints`
 shows it first).
 
+## Rules as formulas
+
+Let `C` be the table of the network (a set of pairs `(height, hash)`, plus the genesis block as
+checkpoint 0), `tip` the height of the active tip and `f` the fork point (the last common ancestor) of a
+reorganization.
+
+```text
+block_ok(b)    : for every (h, x) in C with h == b.index:   b.hash == x
+locked(tip)    = max { h : (h, x) in C, h <= tip }          # the highest checkpoint already in the chain (0: genesis)
+reorg_ok(f)    <=>  f >= locked(tip)                        # the checkpointed block itself may not be replaced
+```
+
+A checkpoint at height `h` therefore makes every block at height `h` and below final for this node, and
+a branch that would rewrite them is refused whatever its chainwork. The check costs a comparison per
+header, so it is also applied while headers are downloaded, before any block body is asked for.
+
 ## Adding checkpoints
 
 On a fully synced node:

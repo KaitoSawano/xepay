@@ -37,6 +37,23 @@ is right and this document has a bug.
 `reward(era) = floor(...floor(floor(15 XEPC * 9 / 10) * 9 / 10)...)`, applied `era` times.
 The node refuses any block that would push the supply above the maximum.
 
+In integer arithmetic of ALD (`R_0 = 15 * 10^8`, era length `L = 5,200,000`):
+
+```text
+R_0     = 15 * 10^8 ALD
+R_{e+1} = floor( R_e * 9 / 10 )                   # the reward of era e+1
+subsidy(h) = R_{floor(h / L)}                     # with the base rules; the genesis block is block 0 of era 0
+S(h)    = sum of subsidy(i) for i = 0 .. h        # supply after block h
+S(inf)  = L * sum_{e=0..184} R_e = 779,999,957.88 XEPC     # R_e = 0 for e >= 185
+limit   = L * R_0 * sum_{k>=0} (9/10)^k = L * R_0 * 10 = 780,000,000 XEPC   # the real total is below it
+                                                    # because of the rounding down at every step
+time of era e = L * 15 s = 78,000,000 s = about 2.47 years       # if blocks come every 15 s
+```
+
+Example: at block 48,922 the era is `floor(48,922 / 5,200,000) = 0`, so the subsidy is 15 XEPC and the
+supply is `48,923 * 15 = 733,845` XEPC (blocks 0 to 48,922). The first reduction is at block 5,200,000
+(reward 13.5 XEPC).
+
 Emission milestones (computed from the exact reward function; 15 s blocks):
 
 | Era | Reward per block | Cumulative | Approx. year |
@@ -97,12 +114,32 @@ percent mined, current era, remaining blocks).
 
 An address is derived from `SHA3-256(public key || "addr")[..20]` of the Ed25519 public key number 0 and never changes. The hash of the key that signs the next transaction is stored in the account (`auth_hash`).
 
+```text
+h20(pk)        = first 20 bytes of SHA3-256( pk || "addr" )                 # pk = 32-byte Ed25519 public key
+legacy address = Base58( [prefix] || h20(pk_0) || checksum )                 # checksum = first 4 bytes of SHA3-256( SHA3-256( [prefix] || h20 ) )
+bech32 address = Bech32( hrp, h20(pk_0) )                                    # hrp = xepay, xtes or xreg
+seed_i         = SHA3-256( "XEPAY_KDF_V1" || master || [0x01] || be8(i) )    # key number i; pk_i is its public key
+```
+
+The full description of the rotation, the signing digest and the validity equations is in `KEY_ROTATION.md`.
+
 ## 6. Proof of work and difficulty
 
 * **Before the Xephash activation height:** the block hash (SHA3-256 of the header) must be at most the target.
 * **From `XEPHASH_ACTIVATION_*`:** Xephash v1 (memory-hard, see `XEPHASH.md`). Mainnet cache 4 MiB, dataset 128 MiB, epoch 30,000 blocks.
 * **Difficulty:** retargeted every **10 hours = 2,400 blocks** (`DIFFICULTY_ADJUST_INTERVAL`, a rule parameter; regtest never retargets). The change is clamped to 0.25x .. 4x per window and never easier than the proof-of-work limit.
 * **At the Xephash activation:** the difficulty restarts at the genesis `nbits` of the network and the 2,400-block window is counted from the activation block.
+* **Equations** (the same as `CONSENSUS.md`, "Formulas and algorithms"):
+
+```text
+target(nbits)  = mantissa * 256^(exponent - 3)            exponent = nbits >> 24, mantissa = nbits & 0x7fffff
+valid PoW      : result <= target                          # result = SHA3-256 header hash, or Xephash from 60,000
+work           = floor( 2^256 / (target + 1) )             chainwork(b) = chainwork(parent) + work(b)
+retarget       : every 2,400 blocks  target' = min( target * clamp( floor(256 * actual / 36,000), 64, 1024 ) / 256, pow_limit )
+                 actual = MTP(t) - MTP(t - 2,400) in seconds, MTP = median of 11 timestamps
+expected hashes per block = 2^256 / (target + 1)           expected block time = that / network hashrate
+```
+
 * Compact `nbits` format; genesis `nbits` 0x1e0ffff0 (mainnet and testnet; proof-of-work limit `00000fff…f`, 5 leading zero hex digits), 0x207fffff (regtest).
 
 ## 6b. Uncle blocks

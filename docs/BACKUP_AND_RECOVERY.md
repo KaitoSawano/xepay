@@ -95,6 +95,23 @@ The node writes what it keeps in the data directory as AES-256-GCM ciphertext, s
 - **Do not delete `data.key`** while the folder holds sealed data. Start again with an empty `blocks/`, `chainstate/`, `state_db/` and `undo/` and sync if it is lost.
 - **No way back to an older build:** a build before this one cannot read the sealed undo files and small files. Going back means moving the chain data away and syncing again, with the old build.
 
+How a sealed value is made (`node/src/seal.rs`):
+
+```text
+K             = 32 random bytes in data.key (line 1 in hex, line 2: chain=1 or chain=0)
+small file    = "XEPAYSL" 0x01 || nonce(12) || AES-256-GCM( K, nonce, plain, aad = "file:" || file name )
+chain value   =                  nonce(12) || AES-256-GCM( K, nonce, plain, aad )      # 28 bytes longer than the plain value
+aad (chain)   = "xepay-block-record"                 for a record of a block file
+              = "kv|" || folder name || "|" || key    for a value in a database
+nonce         = 12 fresh random bytes for every write
+```
+
+The associated data (`aad`) ties a value to its place: a sealed value copied into another file, or into
+another key of a database, fails the tag check and is refused instead of being read as something else.
+A flipped byte anywhere fails the same check. The node treats such a record like any damaged data (see
+the table below). The `chain=0` line marks a data directory whose chain data was written before the
+sealing existed: that data is read as it is and nothing in it is sealed.
+
 ## 5. The node does not start or the chain looks wrong
 
 | Problem | What to do |

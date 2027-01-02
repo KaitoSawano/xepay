@@ -18,6 +18,23 @@ A <address> <hex of RLP(account)>
 P <address> <hex of public key>
 ```
 
+## What the state root is (formula)
+
+The file is checked against the same root that the block commits to (`root_of_entries`):
+
+```text
+leaf(account of address a)  :  key = SHA3-256( a )             value = SHA3-256( RLP(account) )
+leaf(public key of address a):  key = SHA3-256( "pk|" || a )    value = SHA3-256( public key bytes )
+state_root = root of the Merkle Patricia trie over all these leaves          # empty state: the empty root
+verify(snapshot)  <=>  state_root( accounts, pubkeys of the file ) == header.state_root
+                       and (the node has that block and the root is active there)
+                            ->  header.state_root == block.state_root
+```
+
+`RLP(account)` is the encoding of the account fields (nonce, balance, immature rewards, code, storage,
+and the auth hash when there is one). A single changed balance, address or key changes a leaf, and with it
+the root: the comparison of one 32-byte value covers the whole file.
+
 ## Commands
 
 * `xepay dumpsnapshot <name>` writes `<datadir>/snapshots/<name>`. The name is a plain file

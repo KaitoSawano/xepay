@@ -5,26 +5,69 @@ adds an epoch cache and a dataset (cache -> dataset -> 64 random page reads).
 
 ## Function
 
-* `H` = SHA3-256, words are little-endian `u32`, the nonce is a little-endian `u64`.
-* `fnv(a,b) = (a*0x01000193 mod 2^32) xor b`, `reduce(x,n) = (x*n) >> 32`.
-* `seed(e)` = `H` applied `e` times to 32 zero bytes, `e = block / epoch_length`.
-* Cache: `c[0]=H(seed)`, `c[i]=H(c[i-1])`; then 3 rounds of
-  `c[i] = H(c[i-1] xor c[reduce(first_word(c[i]), n)])`.
-* Dataset item `i`: start from `c[i % n]`, `w[0] ^= i`, hash, fold 128 parents
-  `c[reduce(fnv(i^j, w[j%8]), n)]` with `fnv`, hash again.
-* Hash: `seed = H("XEPHASH1" || header_hash || nonce)`, a 128-byte mix starts as
-  the seed x4, 64 reads of 4 consecutive items are folded in with `fnv`, the mix
-  is compressed to 32 bytes, `result = H("XEPHASH1" || seed || mix_digest)`.
-* The block is valid when `result <= target` (big-endian compare).
+Notation: `H` = SHA3-256, `||` = concatenation, `^` = xor, all words are 32-bit little-endian
+(`u32`), the nonce is a little-endian `u64`, and arithmetic on words wraps modulo `2^32`.
+
+```text
+fnv(a, b)    = ((a * 0x01000193) mod 2^32) ^ b
+reduce(x, n) = floor(x * n / 2^32)                 # maps a u32 into 0 .. n-1
+seed(e)      = H^e(0^32)                           # H applied e times to 32 zero bytes,  e <= 1,000,000
+epoch(h)     = floor(h / epoch_length)             # h = block height
+```
+
+**Cache** (`n` items of 32 bytes; `n = cache_bytes / 32`):
+
+```text
+c[0] = H(seed(e))
+c[i] = H(c[i-1])                                    for i = 1 .. n-1
+repeat 3 times:                                     # CACHE_ROUNDS
+    for i = 0 .. n-1:
+        j    = reduce(first_word(c[i]), n)
+        c[i] = H( c[(i - 1) mod n]  ^  c[j] )       # c[-1] is c[n-1]
+```
+
+**Dataset item** `D(i)` (computed from the cache; a miner stores all of them):
+
+```text
+w = words(c[i mod n])                               # 8 words
+w[0] = w[0] ^ i
+w = words(H(bytes(w)))
+for j = 0 .. 127:                                   # DATASET_PARENTS
+    p = reduce( fnv(i ^ j, w[j mod 8]), n )
+    for k = 0 .. 7:  w[k] = fnv(w[k], words(c[p])[k])
+D(i) = H(bytes(w))
+```
+
+**Hash** of a header (`hh` = `Block::seal_hash()`, the header hash without the nonce) and a nonce.
+The dataset has `N` items of 32 bytes, read in pages of 4 items, so there are `N / 4` pages:
+
+```text
+seed = H("XEPHASH1" || hh || nonce_le8)
+s0   = first_word(seed)
+mix  = seed repeated 4 times                        # 32 words = 128 bytes
+for a = 0 .. 63:                                    # ACCESSES
+    page = reduce( fnv(a ^ s0, mix[a mod 32]), N / 4 )
+    for t = 0 .. 3:
+        item = D(4 * page + t)                      # 8 words
+        for k = 0 .. 7:  mix[8*t + k] = fnv(mix[8*t + k], item[k])
+for j = 0 .. 7:                                     # compress 32 words into 8
+    cmix[j] = fnv(fnv(fnv(mix[4j], mix[4j+1]), mix[4j+2]), mix[4j+3])
+mix_digest = bytes(cmix)
+result     = H("XEPHASH1" || seed || mix_digest)
+```
+
+The block is valid when `result <= target` with both read as 256-bit big-endian numbers
+(`target` comes from `nbits`, see `CONSENSUS.md`). The expected number of hashes per block is
+`2^256 / (target + 1)`, the same quantity as the work of the block.
 
 Verification uses only the cache (light mode, about 1-3 ms). Miners build the
 full dataset once per epoch. Parameters per network (`Params`):
 
 | Network | Cache | Dataset | Epoch length |
 |---|---|---|---|
-| Main | 4 MiB | 128 MiB | 30,000 blocks |
-| Test | 512 KiB | 8 MiB | 30,000 blocks |
-| Regtest | 8 KiB | 128 KiB | 100 blocks |
+| Main | 4 MiB (131,072 items) | 128 MiB (4,194,304 items) | 30,000 blocks |
+| Test | 512 KiB (16,384 items) | 8 MiB (262,144 items) | 30,000 blocks |
+| Regtest | 8 KiB (256 items) | 128 KiB (4,096 items) | 100 blocks |
 
 ## Integration
 

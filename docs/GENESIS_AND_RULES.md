@@ -74,6 +74,31 @@ that changes the interval moves the era counter, so use it only for changes that
 A rule that is coded but waits for an activation height is `consensus/src/asert.rs` (ASERT difficulty, setting
 `MAIN_ASERT`/`TEST_ASERT`, both `None`): it changes nothing until a release sets one (`docs/ASERT_DIFFICULTY.md`).
 
+### How a rule is found for a height (formulas)
+
+```text
+rules_at(h)   = BASE_RULES                                  if no era of the schedule has activation_height <= h
+              = era.rules of the LAST era with activation_height <= h       otherwise
+                (the schedule is sorted by activation_height; every era holds a complete rule set)
+
+reward_reductions(h):                                       # the number of reward steps up to height h
+    steps = 0 ; start = 0 ; L = BASE interval (5,200,000)
+    for each era with activation_height <= h:
+        steps += floor( (era.activation_height - start) / L )          # the segment that ended at this era
+        start  = era.activation_height ;  L = era.rules.subsidy_halving_interval
+    steps += floor( (h - start) / L )
+subsidy(h)    = 15 * 10^8 ALD, multiplied by 9/10 and rounded down, `reward_reductions(h)` times
+```
+
+With an empty schedule (today) this is `floor(h / 5,200,000)`. A new era length counts only from its own
+activation height, so the reductions already made are never measured again; that is why a change of the
+interval cannot move the past.
+
+**Fingerprints.** `consensus_fingerprint_for(network)` hashes only the fatal parameters, so it never changes
+in a soft fork; `rules_in_force_fingerprint_for(network, h)` also hashes the eras that are active at `h` (and the
+two feature activation heights). The first one separates networks, the second one separates rule sets (see
+`P2P_NETWORK.md`, handshake).
+
 ## 3. The hard rules
 
 1. Change a fatal parameter (including the signature logic) -> the genesis hash changes -> hard fork, the
