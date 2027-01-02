@@ -1470,7 +1470,7 @@ pub fn validate_block(
     // Verify total supply does not exceed MAX_MONEY after this block
     // Only the subsidy is newly created money; the fees inside `reward` already exist.
     let new_supply = chain
-        .circulating_supply()
+        .circulating_supply_fast()
         .checked_add(block.subsidy)
         .ok_or_else(|| ValidationError::new("E041", "supply overflow"))?;
     if new_supply > spec::MAX_SUPPLY {

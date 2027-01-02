@@ -398,6 +398,7 @@ fn load_chain_with(allow_repair: bool) -> std::io::Result<Blockchain> {
         state,
         fault: None,
         hash_index: std::sync::Mutex::new(crate::blockchain::ChainHashIndex::default()),
+        supply_index: std::sync::Mutex::new(crate::blockchain::SupplyIndex::default()),
     };
 
     // Populate the address list from the state snapshot and from the

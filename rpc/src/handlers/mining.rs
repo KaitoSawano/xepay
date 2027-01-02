@@ -258,7 +258,7 @@ impl RpcHandler {
                 };
                 let subsidy = Blockchain::calculate_reward(next_index);
 
-                if chain.circulating_supply().saturating_add(subsidy) > consensus::max_supply() {
+                if chain.circulating_supply_fast().saturating_add(subsidy) > consensus::max_supply() {
                     return RpcResponse::err("max supply reached");
                 }
 

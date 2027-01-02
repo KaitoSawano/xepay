@@ -279,11 +279,14 @@ checked arithmetic in the mempool and the overlay. Reorganization: `switch_branc
   No caller outside the tests; do not use them for new code.
 - E050 (a block too far ahead of the clock) uses the local clock, also when the chain is checked at start. A clock set far back
   can make a node refuse its own newest blocks until the clock is right.
-- `Blockchain::circulating_supply` adds up the subsidy of every block (O(chain)), and `validate_block` calls it once for each block.
-  When a node downloads a long chain, the total work grows with the square of the chain length (two million blocks: about
-  2 x 10^12 additions). The result is correct. A running total kept next to `chain.chain` would fix it, but `chain.chain` is a
-  public `Vec` that the sync, mining and reorganization code push to and truncate in many places, so the change needs a compiler and
-  the reorganization tests.
+- `Blockchain::circulating_supply` still adds up the subsidy of every block (O(chain)); it is the plain sum that the whole-chain
+  check (`rule_total_supply`) and the tests use. The checks that run for every block (`validate_block`, the block template, the
+  `getblocktemplate` supply test) use `circulating_supply_fast`, which keeps a running total (`SupplyIndex`, remembers chain length,
+  tip hash and tip subsidy): one block on top of the last answer costs one addition, anything else (a reorganization, another tip)
+  adds the chain up again. Before this, the work of a download grew with the square of the chain length (two million blocks: about
+  2 x 10^12 additions). The number is the same, saturation included; `tests/src/integration/supply_cache_test.rs` compares both
+  after appends, truncation, a replaced tip, a longer branch and a saturated total. A block is never changed in place on a live
+  node (its hash commits to the subsidy); only tests do that, and they use the plain sum.
 - The queue of transactions with a later nonce (`queue_transaction`) can check only what does not depend on the missing
   transactions. The key of a later nonce cannot be tied to the address until the earlier ones are known, so a transaction with a
   valid format and signature from a random key, for any sender address, is queued. Up to `MAX_QUEUED_TXS_PER_SENDER` (16) per sender and

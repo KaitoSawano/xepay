@@ -63,6 +63,7 @@ mod storage_durability_test;
 mod storage_recovery_test;
 mod storage_test;
 mod stratum_test;
+mod supply_cache_test;
 mod supply_reorg_test;
 mod timestamp_protection_test;
 mod txpool_test;

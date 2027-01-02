@@ -71,5 +71,29 @@ class PunishmentTests(unittest.TestCase):
         self.assertIn('"E901"', read("p2p/src/relay/sync.rs"))
 
 
+class SupplyIndexTests(unittest.TestCase):
+    """The per-block supply check must not add the whole chain up (O(n^2) sync)."""
+
+    def test_the_per_block_paths_use_the_running_total(self):
+        self.assertIn("circulating_supply_fast()", read("chain/src/validation.rs"))
+        self.assertIn("circulating_supply_fast()", read("rpc/src/handlers/mining.rs"))
+        bc = read("chain/src/blockchain.rs")
+        self.assertIn("pub fn circulating_supply_fast", bc)
+        # validate_block must not call the plain sum any more
+        val = read("chain/src/validation.rs")
+        block = val[val.index("Verify total supply does not exceed MAX_MONEY"):]
+        block = block[: block.index("Ok(())")]
+        self.assertNotIn(".circulating_supply()", block)
+
+    def test_the_whole_chain_check_and_the_tests_keep_the_plain_sum(self):
+        self.assertIn("chain.circulating_supply()", read("chain/src/validation.rs"))
+        self.assertIn("pub fn circulating_supply(&self)", read("chain/src/blockchain.rs"))
+
+    def test_every_constructor_of_blockchain_sets_the_index(self):
+        for rel in ("chain/src/blockchain.rs", "storage/src/mod.rs"):
+            with self.subTest(rel=rel):
+                self.assertIn("supply_index:", read(rel))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -558,6 +558,60 @@ pub struct Blockchain {
     pub fault: Option<String>,
     /// Lookup table from block hash to height (see `ChainHashIndex`).
     pub hash_index: std::sync::Mutex<ChainHashIndex>,
+    /// Running total of the subsidies of the chain (see `SupplyIndex`).
+    pub supply_index: std::sync::Mutex<SupplyIndex>,
+}
+
+/// The sum of `subsidy` over the active chain, kept so that the supply check of one block does not
+/// add up the whole chain again (it did, which made the sync of a chain of n blocks cost O(n^2)).
+///
+/// Like `ChainHashIndex` it is not updated by the writers of `Blockchain::chain` (reorganizations
+/// and tests change that vector in many places); it remembers the length, the tip hash and the tip
+/// subsidy it was built for. One block appended on top of that tip adds one subsidy; anything else
+/// (a reorganization, a shorter chain, a different tip) adds the chain up again. The hash of a
+/// block commits to its subsidy and to the hash of its parent, so the same length and tip hash is
+/// the same chain. The total saturates exactly like `Blockchain::circulating_supply`.
+///
+/// `circulating_supply` stays the plain sum (the check of the whole chain, and the reference that
+/// the tests compare this with); `circulating_supply_fast` is for the paths that run per block.
+#[derive(Debug, Default)]
+pub struct SupplyIndex {
+    len: usize,
+    tip: String,
+    tip_subsidy: u64,
+    sum: u64,
+}
+
+impl SupplyIndex {
+    fn total(&mut self, chain: &[Block]) -> u64 {
+        let last = match chain.last() {
+            Some(b) => b,
+            None => {
+                *self = SupplyIndex::default();
+                return 0;
+            }
+        };
+        if self.len == chain.len() && self.tip == last.hash && self.tip_subsidy == last.subsidy {
+            return self.sum;
+        }
+        let appended_one = self.len > 0
+            && chain.len() == self.len.saturating_add(1)
+            && chain
+                .get(self.len - 1)
+                .map(|b| b.hash == self.tip && b.subsidy == self.tip_subsidy)
+                .unwrap_or(false);
+        if appended_one {
+            self.sum = self.sum.saturating_add(last.subsidy);
+        } else {
+            self.sum = chain
+                .iter()
+                .fold(0u64, |acc, b| acc.saturating_add(b.subsidy));
+        }
+        self.len = chain.len();
+        self.tip = last.hash.clone();
+        self.tip_subsidy = last.subsidy;
+        self.sum
+    }
 }
 
 /// A table from block hash to height, so that "do I have this block?" is one
@@ -659,6 +713,7 @@ impl Blockchain {
             state,
             fault: None,
             hash_index: std::sync::Mutex::new(ChainHashIndex::default()),
+            supply_index: std::sync::Mutex::new(SupplyIndex::default()),
         }
     }
 
@@ -684,6 +739,16 @@ impl Blockchain {
             Ok(Some(acc)) => acc.nonce,
             _ => 0,
         }
+    }
+
+    /// The same number as `circulating_supply`, without adding the whole chain up each time: one
+    /// block on top of the last answer costs one addition (`SupplyIndex`). For the checks that run
+    /// for every block; `circulating_supply` stays the plain sum.
+    pub fn circulating_supply_fast(&self) -> u64 {
+        // A poisoned lock only means that another thread panicked while it held the total; the
+        // total is rebuilt from the chain whenever it does not match it.
+        let mut index = self.supply_index.lock().unwrap_or_else(|e| e.into_inner());
+        index.total(&self.chain)
     }
 
     /// Total coins created so far. Only the subsidy is new money; the fees inside
@@ -1851,7 +1916,7 @@ impl Blockchain {
 
         // Only the subsidy creates new coins; the fees are already in circulation.
         let new_supply = self
-            .circulating_supply()
+            .circulating_supply_fast()
             .checked_add(subsidy)
             .ok_or_else(|| "circulating supply overflow".to_string())?;
         if new_supply > spec::MAX_SUPPLY {
