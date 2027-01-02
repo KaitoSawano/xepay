@@ -15,6 +15,16 @@ Every account whose coins (spendable plus immature rewards) are more than zero. 
 coins are ordered by address. `limit` is 1 to 500 (default 100). The pseudo-account `GENESIS` is
 listed like any other; its `nonce` field is not a transaction counter but the height of the chain, which the node keeps there.
 
+`total` is the spendable coins plus the immature ones at the tip. A block reward is immature until
+`coinbase_maturity` (100) blocks have passed. The node settles a matured reward into the balance only
+when the account is next touched, so the list decides by height, as `getbalance` does:
+
+```text
+spendable = account.balance + sum( r  for (h, r) in account.immature_rewards  if tip >= h + maturity )
+immature  =                   sum( r  for (h, r) in account.immature_rewards  if tip <  h + maturity )
+total     = spendable + immature                      # saturating; never left out of the list
+```
+
 ## Where the coins came from
 
 For every listed address the node adds the chain up once, block by block:

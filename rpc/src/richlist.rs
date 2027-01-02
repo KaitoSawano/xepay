@@ -69,32 +69,48 @@ pub struct Row {
     pub address: String,
     /// Spendable plus immature coins.
     pub total: u64,
-    /// Coins that can be spent at the tip.
+    /// Coins that can be spent at the tip (rewards whose maturity height is reached included).
     pub balance: u64,
-    /// Rewards that are not mature yet.
+    /// Rewards that are not mature yet at the tip.
     pub immature: u64,
     pub nonce: u64,
     pub provenance: Provenance,
 }
 
-/// The coins of an account: spendable and immature. `None` when the sum does not fit in `u64`
-/// (it cannot, because the supply is far below that; the answer shows the account without a total
-/// rather than a wrong one).
-pub fn total_of(account: &Account) -> Option<u64> {
-    let mut total = account.balance;
-    for v in account.immature_rewards.values() {
-        total = total.checked_add(*v)?;
+/// The coins of an account at `height`: `(spendable, immature)`. A reward is settled into
+/// `account.balance` only when the account is touched, so a reward whose maturity height has been
+/// reached still sits in `immature_rewards`; it is spendable and counted as such here, exactly as
+/// `StateDB::mature_balance_at` and `immature_balance_of` do. The sums saturate: an account whose
+/// coins do not fit in `u64` (it cannot happen, the supply is far below) shows the largest value
+/// and a non-zero `unexplained_aldian`, instead of being left out of the list.
+pub fn split_of(account: &Account, height: u64) -> (u64, u64) {
+    let maturity = crate::consensus::rules::coinbase_maturity_at(height);
+    let mut spendable = account.balance;
+    let mut immature = 0u64;
+    for (credited_at, amount) in &account.immature_rewards {
+        if height >= credited_at.saturating_add(maturity) {
+            spendable = spendable.saturating_add(*amount);
+        } else {
+            immature = immature.saturating_add(*amount);
+        }
     }
-    Some(total)
+    (spendable, immature)
 }
 
-/// The `limit` accounts with the largest totals, largest first (equal totals by address). An
-/// account without coins is not listed. `rows` are filled with the provenance by `fill`.
-pub fn top_accounts(accounts: &BTreeMap<String, Account>, limit: usize) -> Vec<Row> {
+/// The coins of an account: spendable plus immature.
+pub fn total_of(account: &Account, height: u64) -> u64 {
+    let (spendable, immature) = split_of(account, height);
+    spendable.saturating_add(immature)
+}
+
+/// The `limit` accounts with the largest totals at `height` (the tip), largest first (equal
+/// totals by address). An account without coins is not listed. The provenance of the rows is
+/// filled by `fill`.
+pub fn top_accounts(accounts: &BTreeMap<String, Account>, limit: usize, height: u64) -> Vec<Row> {
     let mut all: Vec<(String, u64, &Account)> = accounts
         .iter()
         .filter_map(|(addr, acc)| {
-            let total = total_of(acc)?;
+            let total = total_of(acc, height);
             if total == 0 {
                 None
             } else {
@@ -107,12 +123,12 @@ pub fn top_accounts(accounts: &BTreeMap<String, Account>, limit: usize) -> Vec<R
     all.into_iter()
         .enumerate()
         .map(|(i, (address, total, acc))| {
-            let immature = total.saturating_sub(acc.balance);
+            let (balance, immature) = split_of(acc, height);
             Row {
                 rank: i + 1,
                 address,
                 total,
-                balance: acc.balance,
+                balance,
                 immature,
                 nonce: acc.nonce,
                 provenance: Provenance::default(),
@@ -259,7 +275,8 @@ pub fn answer(
     supply: u64,
     limit: usize,
 ) -> Value {
-    let mut rows = top_accounts(accounts, limit);
+    let height = blocks.last().map(|b| b.index).unwrap_or(0);
+    let mut rows = top_accounts(accounts, limit, height);
     fill(&mut rows, blocks);
     let supply = u128::from(supply);
     let chain_blocks = blocks.len().saturating_sub(1) as u128;
@@ -267,10 +284,8 @@ pub fn answer(
     let mut top10: u128 = 0;
     let mut holders: u64 = 0;
     for acc in accounts.values() {
-        if let Some(t) = total_of(acc) {
-            if t > 0 {
-                holders += 1;
-            }
+        if total_of(acc, height) > 0 {
+            holders += 1;
         }
     }
     for (i, r) in rows.iter().enumerate() {
@@ -284,7 +299,7 @@ pub fn answer(
         .map(|r| row_json(r, supply, chain_blocks))
         .collect();
     json!({
-        "height": blocks.last().map(|b| b.index),
+        "height": height,
         "circulating_supply": to_coin(u64::try_from(supply).unwrap_or(u64::MAX)),
         "holders": holders,
         "listed": rows.len(),
@@ -324,7 +339,7 @@ mod tests {
         m.insert("a".to_string(), acc(5));
         m.insert("c".to_string(), acc(9));
         m.insert("z".to_string(), acc(0));
-        let rows = top_accounts(&m, 2);
+        let rows = top_accounts(&m, 2, 1_000);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].address, "c");
         assert_eq!(rows[1].address, "a"); // equal totals: by address
@@ -332,9 +347,22 @@ mod tests {
     }
 
     #[test]
-    fn immature_rewards_count_in_the_total() {
+    fn a_reward_is_immature_until_its_maturity_height() {
+        let maturity = crate::consensus::rules::coinbase_maturity_at(1_000);
         let mut a = acc(10);
-        a.immature_rewards.insert(7, 4);
-        assert_eq!(total_of(&a), Some(14));
+        a.immature_rewards.insert(1_000, 4); // credited at the tip: immature
+        a.immature_rewards.insert(1_000 - maturity, 6); // matured at the tip, not settled yet
+        assert_eq!(split_of(&a, 1_000), (16, 4));
+        assert_eq!(total_of(&a, 1_000), 20);
+    }
+
+    #[test]
+    fn a_total_that_does_not_fit_is_kept_in_the_list() {
+        let mut a = acc(u64::MAX);
+        a.immature_rewards.insert(5, 7);
+        assert_eq!(total_of(&a, 5), u64::MAX);
+        let mut m = BTreeMap::new();
+        m.insert("big".to_string(), a);
+        assert_eq!(top_accounts(&m, 10, 5).len(), 1);
     }
 }

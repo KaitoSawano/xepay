@@ -52,10 +52,18 @@ class RulesOfTheCodeTests(unittest.TestCase):
 
     def test_the_sums_cannot_overflow_or_panic(self):
         code = read("rpc/src/richlist.rs")
-        # the totals are 128 bit; the account total is a checked sum
-        self.assertIn("checked_add", code)
+        # the totals are 128 bit; the coins of one account are a saturating sum
+        self.assertIn("saturating_add", code)
         self.assertNotIn(".unwrap()", code.split("#[cfg(test)]")[0])
         self.assertNotIn(".expect(", code.split("#[cfg(test)]")[0])
+
+    def test_the_split_follows_the_maturity_rule_of_the_state(self):
+        code = read("rpc/src/richlist.rs")
+        self.assertIn("coinbase_maturity_at", code)
+        self.assertIn("credited_at.saturating_add(maturity)", code)
+        state = read("storage/src/accounts/state.rs")
+        self.assertIn("current_height >= height.saturating_add(maturity)", state)
+        self.assertIn("spendable", read("docs/RICH_LIST.md"))
 
     def test_the_answer_says_it_is_not_a_verdict(self):
         self.assertIn("not a verdict", read("docs/RICH_LIST.md"))
@@ -70,8 +78,15 @@ class RulesOfTheCodeTests(unittest.TestCase):
     def test_the_list_is_not_a_consensus_change(self):
         doc = read("docs/RICH_LIST.md")
         self.assertIn("needs no activation height", doc)
-        code = read("rpc/src/richlist.rs")
-        self.assertNotIn("consensus::", code)
+        # it only reads: nothing that writes the state or a block is called
+        code = read("rpc/src/richlist.rs").split("#[cfg(test)]")[0]
+        for writer in ("credit_reward", "update_account", "apply_transaction", "commit_block",
+                       "rollback_block", "set_tip", "import_all"):
+            with self.subTest(writer=writer):
+                self.assertNotIn(writer, code)
+        handler = read("rpc/src/handlers/richlist.rs")
+        self.assertIn("blocking_read()", handler)
+        self.assertNotIn("blocking_write", handler)
 
 
 if __name__ == "__main__":
