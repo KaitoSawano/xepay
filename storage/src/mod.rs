@@ -524,10 +524,7 @@ pub fn mempool_stamps(
     mempool: &[crate::transaction::Transaction],
     now_secs: u64,
 ) -> std::collections::HashMap<String, u64> {
-    mempool
-        .iter()
-        .map(|t| (t.txid.clone(), now_secs))
-        .collect()
+    mempool.iter().map(|t| (t.txid.clone(), now_secs)).collect()
 }
 
 /// Return a description of the first structural problem in the loaded
@@ -911,10 +908,7 @@ pub fn load_blocks() -> std::io::Result<Vec<Block>> {
             let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
                 as usize;
             offset += 4;
-            if offset
-                .checked_add(len)
-                .is_none_or(|end| end > buffer.len())
-            {
+            if offset.checked_add(len).is_none_or(|end| end > buffer.len()) {
                 ok = false;
                 break;
             }

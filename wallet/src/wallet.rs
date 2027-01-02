@@ -64,7 +64,10 @@ impl std::fmt::Debug for Wallet {
             .field("encrypted", &self.encrypted)
             .field("salt", &self.salt)
             .field("nonce", &self.nonce)
-            .field("cached_password", &self.cached_password.as_ref().map(|_| "<hidden>"))
+            .field(
+                "cached_password",
+                &self.cached_password.as_ref().map(|_| "<hidden>"),
+            )
             .finish()
     }
 }

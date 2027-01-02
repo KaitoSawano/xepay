@@ -87,7 +87,10 @@ fn a_reorganization_to_a_shorter_or_a_different_chain_is_followed() {
         same(&chain, "tip subsidy changed");
         // genesis + (101 + 102 + 103 + 104) + 7,777 + 1 + 999
         let genesis = chain.chain[0].subsidy;
-        assert_eq!(chain.circulating_supply_fast(), genesis + 410 + 7_777 + 1 + 999);
+        assert_eq!(
+            chain.circulating_supply_fast(),
+            genesis + 410 + 7_777 + 1 + 999
+        );
     });
 }
 

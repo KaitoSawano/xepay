@@ -421,12 +421,7 @@ impl KvDb {
     /// Up to `limit` entries whose key starts with `prefix`, in key order, beginning at the first
     /// key that is `>= start` (use `start = prefix` for the first page, and the last key of a
     /// page plus a zero byte for the next one). It reads only what it returns.
-    pub fn scan(
-        &mut self,
-        prefix: &[u8],
-        start: &[u8],
-        limit: usize,
-    ) -> Result<KvEntries, String> {
+    pub fn scan(&mut self, prefix: &[u8], start: &[u8], limit: usize) -> Result<KvEntries, String> {
         if limit == 0 {
             return Ok(Vec::new());
         }

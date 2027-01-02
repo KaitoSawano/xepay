@@ -45,9 +45,8 @@ fn seal(json: &str, password: &str) -> Result<Vec<u8>, String> {
     let nonce = hex::decode(crate::utils::random_hex(SEAL_NONCE_LEN)).map_err(|e| e.to_string())?;
     let key = encryption::try_derive_key(password, &salt_hex)?;
     let ciphertext = encryption::aes_encrypt_bytes(&key, &nonce, json.as_bytes())?;
-    let mut out = Vec::with_capacity(
-        SEALED_MAGIC.len() + SEAL_SALT_LEN + SEAL_NONCE_LEN + ciphertext.len(),
-    );
+    let mut out =
+        Vec::with_capacity(SEALED_MAGIC.len() + SEAL_SALT_LEN + SEAL_NONCE_LEN + ciphertext.len());
     out.extend_from_slice(SEALED_MAGIC);
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);

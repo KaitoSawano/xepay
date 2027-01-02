@@ -194,8 +194,8 @@ pub fn fill(rows: &mut [Row], blocks: &[Block]) {
 /// explain. Zero when the account holds exactly what the blocks gave it.
 pub fn unexplained(row: &Row) -> i128 {
     let p = &row.provenance;
-    let expected = p.genesis as i128 + p.mined as i128 + p.uncle as i128 + p.received as i128
-        - p.sent as i128;
+    let expected =
+        p.genesis as i128 + p.mined as i128 + p.uncle as i128 + p.received as i128 - p.sent as i128;
     row.total as i128 - expected
 }
 

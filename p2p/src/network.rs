@@ -1815,9 +1815,7 @@ impl Network {
                     return;
                 }
 
-                let may_scan = new_items
-                    .iter()
-                    .any(|i| i.inv_type == InvType::Transaction)
+                let may_scan = new_items.iter().any(|i| i.inv_type == InvType::Transaction)
                     && self.take_mempool_scan();
                 let chain = self.chain.read().await;
                 // One pass over the mempool per message (not one per announced txid): a message
@@ -1917,7 +1915,8 @@ impl Network {
                         };
                         if over {
                             drop(chain);
-                            self.punish(id, 20, "getdata block rate limit exceeded").await;
+                            self.punish(id, 20, "getdata block rate limit exceeded")
+                                .await;
                             return;
                         }
                     }
@@ -1934,7 +1933,9 @@ impl Network {
                             if !self.queue_message(id, &msg) {
                                 return; // write buffer full, stop answering
                             }
-                            if let (Message::Block(_), Some(c)) = (&msg, self.connections.get_mut(&id)) {
+                            if let (Message::Block(_), Some(c)) =
+                                (&msg, self.connections.get_mut(&id))
+                            {
                                 c.blocks_served = c.blocks_served.saturating_add(1);
                             }
                         }

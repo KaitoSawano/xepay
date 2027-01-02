@@ -321,7 +321,9 @@ fn released_transactions_are_handed_to_the_relay_once() {
 fn the_list_for_the_relay_is_bounded() {
     with_temp_datadir(|| {
         let mut chain = Blockchain::new();
-        let ids: Vec<String> = (0..MAX_QUEUED_TXS + 10).map(|i| format!("{:064x}", i)).collect();
+        let ids: Vec<String> = (0..MAX_QUEUED_TXS + 10)
+            .map(|i| format!("{:064x}", i))
+            .collect();
         chain.note_promoted_for_relay(ids);
         assert_eq!(chain.promoted_unannounced.len(), MAX_QUEUED_TXS);
         // the newest ids are kept

@@ -128,8 +128,8 @@ fn bug_n_wallet_does_not_save_plaintext_after_decrypt() {
         wallet.save_default().expect("save failed");
 
         // Load and decrypt
-        let loaded = Wallet::load_default_with_password("super_secret_password")
-            .expect("load failed");
+        let loaded =
+            Wallet::load_default_with_password("super_secret_password").expect("load failed");
         assert!(loaded.encrypted, "Wallet must be encrypted on disk");
 
         let decrypted = loaded
@@ -144,8 +144,8 @@ fn bug_n_wallet_does_not_save_plaintext_after_decrypt() {
         decrypted.save_default().expect("re-save failed");
 
         // Reload: the wallet must STILL be encrypted on disk.
-        let reloaded = Wallet::load_default_with_password("super_secret_password")
-            .expect("reload failed");
+        let reloaded =
+            Wallet::load_default_with_password("super_secret_password").expect("reload failed");
         assert!(
             reloaded.encrypted,
             "Wallet must remain encrypted on disk after re-save"

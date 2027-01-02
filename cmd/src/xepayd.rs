@@ -216,7 +216,10 @@ async fn async_main(selected_network: Network, is_daemon_child: bool) {
         }
     };
 
-    println!("[node] Chain loaded: height {}", chain.read().await.height());
+    println!(
+        "[node] Chain loaded: height {}",
+        chain.read().await.height()
+    );
 
     // A PID file that is left behind means the last run did not end cleanly (killed, power
     // loss, crash). The state was already repaired while the chain was loaded; the last blocks

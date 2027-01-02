@@ -1,8 +1,17 @@
 #![doc = include_str!("../README.md")]
-
 // XEPAY: lint-only change (see docs/VENDORING.md): a path dependency is linted like our own code, so
 // `cargo clippy -- -D warnings` would fail on upstream style. No code is changed.
-#![allow(warnings, missing_docs, clippy::all, clippy::cargo, clippy::pedantic, clippy::nursery, clippy::unwrap_used, clippy::indexing_slicing, clippy::disallowed_methods)]
+#![allow(
+    warnings,
+    missing_docs,
+    clippy::all,
+    clippy::cargo,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::disallowed_methods
+)]
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use syn::spanned::Spanned;

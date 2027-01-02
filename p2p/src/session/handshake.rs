@@ -308,7 +308,10 @@ mod tests {
         let msg = version_with_agent(&peer, ua, 5);
         let err = handle_version(&mut peer, &msg).unwrap_err();
         assert!(err.contains("another network"), "{}", err);
-        assert_eq!(peer.protocol_version, 0, "a refused peer must not be recorded");
+        assert_eq!(
+            peer.protocol_version, 0,
+            "a refused peer must not be recorded"
+        );
     }
 
     #[test]

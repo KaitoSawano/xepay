@@ -313,8 +313,8 @@ fn sealed_name(path: &Path) -> String {
 /// Like `write_atomic`, and the content is sealed when the data directory has a key
 /// (`crate::seal`). Use it for the files that only the node reads.
 pub fn write_sealed(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
-    let bytes = crate::seal::seal_file(&sealed_name(path), data.to_vec())
-        .map_err(std::io::Error::other)?;
+    let bytes =
+        crate::seal::seal_file(&sealed_name(path), data.to_vec()).map_err(std::io::Error::other)?;
     write_atomic(path, &bytes, private)
 }
 

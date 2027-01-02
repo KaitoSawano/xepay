@@ -384,14 +384,15 @@ impl SyncState {
         while self.rejected_tips.len() >= MAX_REJECTED_TIPS {
             self.rejected_tips.pop_front();
         }
-        self.rejected_tips.push_back((hash.to_string(), Instant::now()));
+        self.rejected_tips
+            .push_back((hash.to_string(), Instant::now()));
     }
 
     /// Was this block the tip of a branch that was refused a short time ago?
     pub fn is_rejected_tip(&self, hash: &str) -> bool {
-        self.rejected_tips.iter().any(|(h, at)| {
-            h == hash && at.elapsed() < Duration::from_secs(REJECTED_TIP_TTL_SECS)
-        })
+        self.rejected_tips
+            .iter()
+            .any(|(h, at)| h == hash && at.elapsed() < Duration::from_secs(REJECTED_TIP_TTL_SECS))
     }
 
     fn forget_old_rejected_tips(&mut self) {

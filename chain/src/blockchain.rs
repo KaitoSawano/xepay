@@ -1258,7 +1258,10 @@ impl Blockchain {
             println!("[mempool] Evicted expired tx {}", txid);
         }
         if to_remove.len() > MAX_LOGGED {
-            println!("[mempool] ... and {} more expired", to_remove.len() - MAX_LOGGED);
+            println!(
+                "[mempool] ... and {} more expired",
+                to_remove.len() - MAX_LOGGED
+            );
         }
     }
 

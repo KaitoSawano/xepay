@@ -66,7 +66,12 @@ pub fn tx_json(tx: &Transaction, readable: bool) -> Value {
 /// A block for `getblock` at `verbosity` 1 (transaction ids), 2 (transactions in hex) or 3 (as 2,
 /// and the text fields as text too). Verbosity 0 is `block_hex`, not a JSON object.
 /// `tip_height` gives `confirmations`; `next_hash` is the hash of the next block, if any.
-pub fn block_json(block: &Block, tip_height: u64, next_hash: Option<&str>, verbosity: u64) -> Value {
+pub fn block_json(
+    block: &Block,
+    tip_height: u64,
+    next_hash: Option<&str>,
+    verbosity: u64,
+) -> Value {
     let readable = verbosity >= 3;
     let size = bincode::serialize(block).map(|b| b.len()).unwrap_or(0);
     let transactions: Vec<Value> = if verbosity <= 1 {

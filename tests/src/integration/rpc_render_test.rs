@@ -10,7 +10,8 @@ use xepay::rpc::render::{block_hex, block_json, text_hex, tx_json};
 use xepay::transaction::Transaction;
 
 fn sample_tx() -> Transaction {
-    let mut t = Transaction::new_with_note("alice", "bob", 150_000_000, 1_000, 7, "hello XEPAY".into());
+    let mut t =
+        Transaction::new_with_note("alice", "bob", 150_000_000, 1_000, 7, "hello XEPAY".into());
     t.public_key = vec![1, 2, 3, 0xab];
     t.signature = vec![9, 8, 7];
     t.next_auth_hash = vec![0xff, 0x00];
@@ -42,7 +43,10 @@ fn a_transaction_has_hex_and_no_raw_text_by_default() {
     assert_eq!(v["note_hex"], text_hex("hello XEPAY"));
     assert_eq!(v["output_script_hex"], text_hex("OP_RETURN note"));
     assert!(v.get("note").is_none(), "raw note text must not be shown");
-    assert!(v.get("output_script").is_none(), "raw script text must not be shown");
+    assert!(
+        v.get("output_script").is_none(),
+        "raw script text must not be shown"
+    );
     // `hex` is the serialization of the transaction and `size` is its length.
     let raw = hex::decode(v["hex"].as_str().unwrap()).unwrap();
     assert_eq!(v["size"].as_u64().unwrap() as usize, raw.len());

@@ -502,8 +502,10 @@ fn sealed_database_values_are_unreadable_and_come_back() {
     let path = dir.path().join("state_db");
     {
         let mut db = KvDb::open(&path).expect("open");
-        db.put(b"key-1", b"value-that-must-not-show-1").expect("put");
-        db.put(b"key-2", b"value-that-must-not-show-2").expect("put");
+        db.put(b"key-1", b"value-that-must-not-show-1")
+            .expect("put");
+        db.put(b"key-2", b"value-that-must-not-show-2")
+            .expect("put");
         db.delete(b"key-2").expect("delete");
         db.flush().expect("flush");
     }
