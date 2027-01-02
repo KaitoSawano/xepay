@@ -21,6 +21,8 @@ pub(super) mod network;
 pub(super) mod node;
 #[path = "proof.rs"]
 pub(super) mod proof;
+#[path = "richlist.rs"]
+pub(super) mod richlist;
 #[path = "snapshot.rs"]
 pub(super) mod snapshot;
 #[path = "transactions.rs"]

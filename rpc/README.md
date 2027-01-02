@@ -13,6 +13,7 @@ The Python client in `clients/` and the command list in `man/src/xepay.1` must f
 | `auth.rs` | RPC login with `rpcuser` / `rpcpassword` (HTTP Basic authentication), next to the cookie file. |
 | `rpc.rs` | The JSON-RPC server and its methods. |
 | `render.rs` | How `getblock` shows a block and its transactions: hex, not raw text. |
+| `richlist.rs` | The numbers of the rich list: the largest accounts and where their coins came from. |
 | `handlers/addrindex.rs` | The address index: `getaddresstxs` |
 | `handlers/chain.rs` | Reading the chain |
 | `handlers/checkpoints.rs` | Checkpoints |
@@ -22,6 +23,7 @@ The Python client in `clients/` and the command list in `man/src/xepay.1` must f
 | `handlers/network.rs` | Peers and connections |
 | `handlers/node.rs` | The node itself |
 | `handlers/proof.rs` | Light client proofs: `getaccountproof` |
+| `handlers/richlist.rs` | The rich list: `getrichlist` |
 | `handlers/snapshot.rs` | State snapshots |
 | `handlers/transactions.rs` | Transactions and messages |
 | `handlers/wallet.rs` | The wallet |

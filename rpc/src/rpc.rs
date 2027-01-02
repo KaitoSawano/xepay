@@ -8,6 +8,8 @@
 pub mod auth;
 #[path = "render.rs"]
 pub mod render;
+#[path = "richlist.rs"]
+pub mod richlist;
 
 use self::handlers::checkpoints::m_getcheckpoints;
 use self::handlers::wallet::{
@@ -855,6 +857,7 @@ impl RpcHandler {
             "verifysnapshot" => self.m_verifysnapshot(req),
             "getaccountproof" => self.m_getaccountproof(req),
             "getaddresstxs" => self.m_getaddresstxs(req),
+            "getrichlist" => self.m_getrichlist(req),
             "txpoolstatus" => self.m_txpoolstatus(),
             "txpoolcontent" => self.m_txpoolcontent(req),
             "estimatefee" => self.m_estimatefee(),

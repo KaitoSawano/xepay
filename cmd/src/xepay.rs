@@ -301,6 +301,19 @@ fn main() {
             }
             rpc::call_and_print("getaddresstxs", params);
         }
+        "getrichlist" => {
+            let mut params = Vec::new();
+            if args.len() >= 3 {
+                match args[2].parse::<u64>() {
+                    Ok(n) => params.push(json!(n)),
+                    Err(_) => {
+                        eprintln!("error: limit must be a number");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            rpc::call_and_print("getrichlist", params);
+        }
         "txpoolstatus" => rpc::call_and_print("txpoolstatus", vec![]),
         "txpoolcontent" => {
             let params = if args.len() >= 3 {
@@ -469,6 +482,7 @@ fn print_help() {
     println!("  verifysnapshot <name>               check a snapshot file against its root and this chain");
     println!("  getaccountproof <address> [hash]    account with a Merkle proof against the state root of the tip");
     println!("  getaddresstxs <address> [limit] [cursor]   history of an address, newest first (needs xepayd -addrindex)");
+    println!("  getrichlist [limit]                        the largest accounts and where their coins came from");
     println!("  txpoolstatus                        pending and queued transaction counts");
     println!(
         "  txpoolcontent [address]             pending and queued transactions by sender and nonce"

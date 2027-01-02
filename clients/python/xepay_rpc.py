@@ -73,7 +73,7 @@ METHODS = (
     "getcreatewalletbech32", "encryptwallet", "walletpassphrase", "walletlock", "getaddressinfo",
     "setlabel", "backupwallet", "getaddtowallet", "getaddtoaddress", "generatetoaddress",
     "sendtoaddress", "sendmessage", "getmessages", "stop", "getrawtransaction",
-    "decoderawtransaction", "testmempoolaccept", "getmempoolinfo", "getmetrics", "dumpsnapshot", "verifysnapshot", "getaccountproof", "getaddresstxs", "txpoolstatus", "txpoolcontent", "estimatefee",
+    "decoderawtransaction", "testmempoolaccept", "getmempoolinfo", "getmetrics", "dumpsnapshot", "verifysnapshot", "getaccountproof", "getaddresstxs", "getrichlist", "txpoolstatus", "txpoolcontent", "estimatefee",
     "validatemempool", "getnonce",
 )
 

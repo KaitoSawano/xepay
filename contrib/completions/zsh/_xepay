@@ -64,6 +64,7 @@ commands=(
   'verifysnapshot:check a snapshot file'
   'getaccountproof:account with a Merkle proof against the state root'
   'getaddresstxs:history of an address (needs xepayd -addrindex)'
+  'getrichlist:the largest accounts and where their coins came from'
   'txpoolstatus:pending and queued transaction counts'
   'txpoolcontent:pending and queued transactions by sender'
   'getnonce:next expected nonce of an address'

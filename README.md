@@ -97,6 +97,7 @@ XEPC_STRATUM_LISTEN=127.0.0.1:3333 ./xepay-miner   # Stratum server for other mi
 | `docs/RPC_API.md`, `docs/WALLET.md`, `docs/GETTING_STARTED.md` | usage |
 | `docs/VERSIONING.md`, `docs/OBSERVABILITY.md` | the version file, logging and metrics |
 | `docs/ADDRESS_INDEX.md` | the optional address index (`-addrindex`, `getaddresstxs`) |
+| `docs/RICH_LIST.md` | the largest accounts and where their coins came from (`getrichlist`) |
 | `docs/STRATUM.md` | the Stratum mining server and client (`xepay-miner`) |
 | `docs/TXPOOL.md`, `docs/SNAPSHOTS.md`, `docs/P2P_ENCRYPTION.md` | the transaction queue, state snapshots, the encrypted transport and NAT-PMP |
 | `docs/CRASH_RECOVERY.md` | what survives a crash, how the node repairs itself, and the keepalive script |

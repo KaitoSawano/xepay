@@ -185,6 +185,10 @@ The account (balance, nonce, hash of the key that must sign next) with a Merkle 
 \fIaddress\fR [\fIlimit\fR] [\fIcursor\fR]
 The history of an address, newest block first: where it sent, received or mined (and mined an uncle), at most \fIlimit\fR entries (default 50, at most 500) per call. \fBnext_cursor\fR of the answer is the \fIcursor\fR of the next call. A sender entry carries the hash of the key that signed and of the next key. The node must run with \fB\-addrindex\fR. See docs/ADDRESS_INDEX.md.
 .TP
+.B getrichlist
+[\fIlimit\fR]
+The accounts with the most coins, largest first (\fIlimit\fR 1 to 500, default 100). For each one: its share of the supply, how much of it was mined (blocks and uncles), received and sent, the first block that mentions it, and \fBunexplained_aldian\fR (0 when the chain explains every coin). It shows where coins came from, not a verdict on fairness. See docs/RICH_LIST.md.
+.TP
 .B txpoolstatus
 Number of pending transactions (in the mempool) and queued transactions (waiting for an earlier nonce).
 .TP
